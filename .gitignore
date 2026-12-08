@@ -1,0 +1,32 @@
+# Compiled binaries & build artifacts
+*.exe
+*.dll
+*.so
+*.dylib
+/morphd
+/morphd-*
+/t4p
+/t4p-*
+/dist/
+/bin/
+
+# Local node credentials, profiles & deployment helper scripts (keep out of git!)
+*_client_info.json
+*_info.json
+node_info.json
+lax_*.json
+tyo_*.json
+sni_profile.json
+run_*_client.ps1
+*.local.json
+*.key
+*.pem
+.env
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.log

@@ -1,0 +1,12 @@
+{
+  "server": "203.0.113.10:23234",
+  "socks": "127.0.0.1:10809",
+  "sni": "www.apple.com",
+  "dest": "www.apple.com:443",
+  "public_key": "<64-hex-x25519-public-key-from-morphd-keygen>",
+  "short_id": "<16-hex-short-id-from-morphd-keygen>",
+  "morph_seed": "<32-hex-morph-seed-from-morphd-keygen>",
+  "mode": "sni-adaptive",
+  "profile": "sni_profile.json",
+  "max_conns": 2
+}

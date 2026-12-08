@@ -1,0 +1,13 @@
+{
+  "listen": "0.0.0.0:23234",
+  "sni": "www.apple.com",
+  "dest": "www.apple.com:443",
+  "private_key": "<64-hex-x25519-private-key-from-morphd-keygen>",
+  "short_id": "<16-hex-short-id-from-morphd-keygen>",
+  "morph_seed": "<32-hex-morph-seed-from-morphd-keygen>",
+  "mode": "sni-adaptive",
+  "profile": "/usr/local/etc/morphd/sni_profile.json",
+  "require_auth": true,
+  "allow_private": false,
+  "show": false
+}
