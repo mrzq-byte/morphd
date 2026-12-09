@@ -3,7 +3,6 @@ package shaper
 import (
 	"crypto/hkdf"
 	"crypto/sha256"
-	"math"
 	"math/rand/v2"
 	"time"
 
@@ -95,11 +94,11 @@ func (c *Config) normalize() {
 		if c.Mode == ModeSNIStrict {
 			c.MaxPaddingRatio = 0.65
 		} else {
-			c.MaxPaddingRatio = 0.40
+			c.MaxPaddingRatio = 0.50
 		}
 	}
 	if c.BootstrapAllowance <= 0 {
-		c.BootstrapAllowance = 8192
+		c.BootstrapAllowance = 16384
 	}
 	if c.CoalesceMin <= 0 {
 		c.CoalesceMin = 1500 * time.Microsecond
@@ -123,10 +122,12 @@ type stateMachine struct {
 	realBytesSent  int64
 	padBytesSent   int64
 	coverPadSent   int64
+	emittedBuckets []int
+	totalEmitted   int
 
-	// Client-side H2 WINDOW_UPDATE mimicry tracking
-	s2cDataSinceAck  int
-	nextAckThreshold int
+	// Client-side H2 WINDOW_UPDATE mimicry tracking (byte-volume based)
+	s2cBytesSinceAck int
+	nextAckBytes     int
 
 	// FRONT cover counter for strict mode
 	frontCoverBudget int
@@ -138,13 +139,14 @@ type stateMachine struct {
 	bridgingUpstream bool
 	bridgeSent       int
 	bridgeStartedAt  time.Time
+	ttfbTriggers     int
 }
 
 const (
 	// maxBridgeRecords bounds cover records emitted while waiting on a slow upstream.
-	maxBridgeRecords = 8
-	// bridgeWindow bounds how long post-TTFB bridging continues (~320ms covers 2 trans-oceanic RTTs).
-	bridgeWindow = 320 * time.Millisecond
+	maxBridgeRecords = 7
+	// bridgeWindow bounds how long post-TTFB bridging continues (~280ms covers ~1.5-2 trans-oceanic RTTs).
+	bridgeWindow = 280 * time.Millisecond
 )
 
 func newStateMachine(cfg Config) *stateMachine {
@@ -188,11 +190,13 @@ func newStateMachine(cfg Config) *stateMachine {
 		maxProfileWire = 4096
 	}
 
+	sampler := profiler.NewAliasSampler(buckets, key[:], 0.12)
 	sm := &stateMachine{
 		cfg:              cfg,
 		state:            StateBootstrap,
 		rng:              rng,
-		sampler:          profiler.NewAliasSampler(buckets, key[:], 0.12),
+		sampler:          sampler,
+		emittedBuckets:   make([]int, sampler.BucketCount()),
 		bootstrap:        append([]int(nil), bootstrap...),
 		slowStart:        append([]int(nil), cfg.Profile.SlowStartS2C...),
 		startedAt:        time.Now(),
@@ -214,15 +218,30 @@ func ensureSeed(seed []byte) []byte {
 }
 
 func (sm *stateMachine) resetAckThreshold() {
-	base := int(math.Round(sm.cfg.Profile.DownUpRatio))
-	if base < 3 {
-		base = 3
+	if sm.maxProfileWire < 4096 {
+		sm.nextAckBytes = 8*1024 + sm.rng.IntN(10*1024)
+		return
 	}
-	jitter := sm.rng.IntN(3) - 1 // [-1, +1]
-	sm.nextAckThreshold = base + jitter
-	if sm.nextAckThreshold < 2 {
-		sm.nextAckThreshold = 2
+	sm.nextAckBytes = 28*1024 + sm.rng.IntN(28*1024)
+}
+
+func (sm *stateMachine) bulkFlushThreshold() int {
+	t := sm.maxProfileWire - 200
+	if t > 13800 {
+		t = 13800
 	}
+	if t < 1024 {
+		t = 1024
+	}
+	return t
+}
+
+func (sm *stateMachine) sampleCoalesceDelayFor(pendingPlainBytes int) time.Duration {
+	if pendingPlainBytes >= 2048 && pendingPlainBytes < sm.bulkFlushThreshold() && sm.cfg.Mode != ModePassthru {
+		// Give consecutive 8KiB bulk writes a brief window (3.5..5.5ms) to merge into 16KiB records.
+		return time.Duration((3.5 + sm.rng.Float64()*2.0) * float64(time.Millisecond))
+	}
+	return sm.sampleCoalesceDelay()
 }
 
 func (sm *stateMachine) remainingPaddingBudget() int64 {
@@ -319,27 +338,27 @@ func (sm *stateMachine) selectTargetWireLen(pendingPlainBytes, minRequiredPlain 
 		}
 	}
 
-	// 3. Large queued buffer (>= 4096B or near profile envelope cap): respect target SNI max record ceiling.
+	// 3. Large queued buffer (>= 4096B or near profile envelope cap): track target SNI upper-tail CDF.
 	bulkCap := sm.maxProfileWire
 	if bulkCap < minWire {
 		bulkCap = minWire
 	}
 	if pendingPlainBytes >= 4096 || pendingPlainBytes+framing.TLSRecordOverhead >= bulkCap {
 		if pendingPlainBytes+framing.TLSRecordOverhead >= bulkCap {
-			loTail := maxInt(minWire, (bulkCap*3)/4)
-			if target, ok := sm.sampler.SampleRange(loTail, bulkCap); ok && target != 8214 {
+			loTail := maxInt(minWire, (bulkCap*4)/5)
+			if target, _, ok := sm.sampler.SampleRangeWithDeficit(loTail, bulkCap, sm.emittedBuckets, sm.totalEmitted); ok && target != 8214 {
 				return framing.ClampWireLen(target)
 			}
 			return framing.ClampWireLen(bulkCap)
 		}
 		searchLo := maxInt(minWire, minInt(pendingPlainBytes+framing.TLSRecordOverhead+5, bulkCap))
-		target, ok := sm.sampler.SampleRange(searchLo, bulkCap)
+		target, _, ok := sm.sampler.SampleRangeWithDeficit(searchLo, bulkCap, sm.emittedBuckets, sm.totalEmitted)
 		if !ok {
 			target = bulkCap
 		}
 		// Never mirror an exact 8192B write as 8214B on the wire.
 		if target == 8214 || target == pendingPlainBytes+framing.TLSRecordOverhead {
-			if bumped, ok := sm.sampler.SampleRange(minInt(target+32, bulkCap), bulkCap); ok && bumped != 8214 {
+			if bumped, _, ok := sm.sampler.SampleRangeWithDeficit(minInt(target+32, bulkCap), bulkCap, sm.emittedBuckets, sm.totalEmitted); ok && bumped != 8214 {
 				target = bumped
 			} else {
 				target = bulkCap
@@ -349,7 +368,7 @@ func (sm *stateMachine) selectTargetWireLen(pendingPlainBytes, minRequiredPlain 
 	}
 
 	// 4. Small/medium writes (SSH keystrokes, inner TLS handshake, HTTP headers):
-	// Break 1:1 size correlation via empirical SNI AliasSampler within envelope bounds.
+	// Break 1:1 size correlation via empirical SNI CDF-deficit sampling within envelope bounds.
 	minTarget := pendingPlainBytes + framing.TLSRecordOverhead
 	if minTarget < minWire {
 		minTarget = minWire
@@ -359,7 +378,7 @@ func (sm *stateMachine) selectTargetWireLen(pendingPlainBytes, minRequiredPlain 
 		envMax = minTarget
 	}
 	searchFloor := minInt(minTarget+1, envMax)
-	target, ok := sm.sampler.SampleRange(searchFloor, envMax)
+	target, _, ok := sm.sampler.SampleRangeWithDeficit(searchFloor, envMax, sm.emittedBuckets, sm.totalEmitted)
 	if !ok {
 		target = sm.sampler.SampleAtLeast(searchFloor)
 	}
@@ -376,7 +395,7 @@ func (sm *stateMachine) selectTargetWireLen(pendingPlainBytes, minRequiredPlain 
 	padNeeded := target - minTarget
 	if padNeeded > 0 && !sm.canSpendPadding(padNeeded) {
 		compactHi := minInt(envMax, maxInt(minTarget+1200, 1500))
-		if cand, ok := sm.sampler.SampleRange(searchFloor, compactHi); ok &&
+		if cand, _, ok := sm.sampler.SampleRangeWithDeficit(searchFloor, compactHi, sm.emittedBuckets, sm.totalEmitted); ok &&
 			cand != minTarget && cand != 8214 && cand != 539 {
 			return framing.ClampWireLen(cand)
 		}
@@ -448,7 +467,15 @@ func (sm *stateMachine) nextResponseCoverBatch() []int {
 	sm.bridgingUpstream = true
 	sm.bridgeSent = 0
 	sm.bridgeStartedAt = time.Now()
+	sm.ttfbTriggers++
 	return batch
+}
+
+func (sm *stateMachine) shouldArmTTFB() bool {
+	if sm.cfg.Mode == ModePassthru || sm.ttfbTriggers >= 2 {
+		return false
+	}
+	return sm.state == StateBootstrap || sm.realBytesSent < 4096
 }
 
 // bridgeActive reports whether progressive post-TTFB bridging should continue.
@@ -460,22 +487,22 @@ func (sm *stateMachine) bridgeActive() bool {
 }
 
 // sampleBridgeGap draws an inter-record gap from the target SNI's measured burst-gap
-// quantiles (clamped to realistic [14ms, 42ms] response cadence).
+// quantiles (clamped to realistic [18ms, 28ms] response cadence).
 func (sm *stateMachine) sampleBridgeGap() time.Duration {
 	q := sm.cfg.Profile.BurstGapMs
 	lo := q.P50
-	if lo < 14 {
-		lo = 14
+	if lo < 18 {
+		lo = 18
 	}
-	if lo > 26 {
-		lo = 26
+	if lo > 22 {
+		lo = 22
 	}
 	hi := q.P90
-	if hi < lo+10 {
-		hi = lo + 10
+	if hi < lo+6 {
+		hi = lo + 6
 	}
-	if hi > 42 {
-		hi = 42
+	if hi > 28 {
+		hi = 28
 	}
 	ms := lo + sm.rng.Float64()*(hi-lo)
 	return time.Duration(ms * float64(time.Millisecond))
@@ -566,7 +593,7 @@ func (sm *stateMachine) shouldEmitInteractiveCompanion(flushedBytes int) (target
 		return 0, 0, false
 	}
 	if !sm.cfg.IsServer {
-		if sm.alternatingTurns >= 2 && sm.rng.Float64() < 0.65 {
+		if sm.alternatingTurns >= 3 && sm.rng.Float64() < 0.40 {
 			w := sm.sampleC2SControlWireLen()
 			if sm.canSpendCoverPadding(w - framing.TLSRecordOverhead) {
 				d := time.Duration((1.0 + sm.rng.Float64()*2.5) * float64(time.Millisecond))
@@ -575,7 +602,7 @@ func (sm *stateMachine) shouldEmitInteractiveCompanion(flushedBytes int) (target
 		}
 		return 0, 0, false
 	}
-	if sm.alternatingTurns >= 2 && flushedBytes < 512 && sm.rng.Float64() < 0.55 {
+	if sm.alternatingTurns >= 3 && flushedBytes < 512 && sm.rng.Float64() < 0.50 {
 		var w int
 		if sm.rng.Float64() < 0.5 {
 			w = sm.cfg.Profile.ControlFrames.SettingsAckWire
@@ -683,6 +710,14 @@ func (sm *stateMachine) sampleIdlePingDelay() time.Duration {
 }
 
 func (sm *stateMachine) recordSent(realBytes, padBytes int) {
+	wireLen := realBytes + padBytes + framing.TLSRecordOverhead
+	if len(sm.emittedBuckets) > 0 {
+		idx := sm.sampler.BucketIndexFor(wireLen)
+		if idx >= 0 && idx < len(sm.emittedBuckets) {
+			sm.emittedBuckets[idx]++
+			sm.totalEmitted++
+		}
+	}
 	sm.realBytesSent += int64(realBytes)
 	if realBytes == 0 {
 		sm.coverPadSent += int64(padBytes)
@@ -691,13 +726,13 @@ func (sm *stateMachine) recordSent(realBytes, padBytes int) {
 	sm.padBytesSent += int64(padBytes)
 }
 
-func (sm *stateMachine) onRecvDataRecord() (shouldSendWindowUpdate bool) {
-	if sm.cfg.IsServer || sm.cfg.Mode == ModePassthru {
+func (sm *stateMachine) onRecvDataRecord(nBytes int) (shouldSendWindowUpdate bool) {
+	if sm.cfg.IsServer || sm.cfg.Mode == ModePassthru || nBytes <= 0 {
 		return false
 	}
-	sm.s2cDataSinceAck++
-	if sm.s2cDataSinceAck >= sm.nextAckThreshold {
-		sm.s2cDataSinceAck = 0
+	sm.s2cBytesSinceAck += nBytes
+	if sm.s2cBytesSinceAck >= sm.nextAckBytes {
+		sm.s2cBytesSinceAck = 0
 		sm.resetAckThreshold()
 		if sm.canSpendCoverPadding(sm.cfg.Profile.ControlFrames.WindowUpdateWire - framing.TLSRecordOverhead) {
 			return true

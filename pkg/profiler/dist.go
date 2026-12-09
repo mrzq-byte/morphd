@@ -19,10 +19,12 @@ type RangeBucket struct {
 // combined with HKDF-seeded weight jitter (inspired by obfs4's probdist.WeightedDist)
 // so different deployments or sessions do not share an identical static distribution.
 type AliasSampler struct {
-	buckets []RangeBucket
-	prob    []float64
-	alias   []int
-	rng     *rand.Rand
+	buckets     []RangeBucket
+	weights     []float64
+	totalWeight float64
+	prob        []float64
+	alias       []int
+	rng         *rand.Rand
 }
 
 // NewAliasSampler constructs an O(1) alias sampler over buckets.
@@ -110,10 +112,12 @@ func NewAliasSampler(buckets []RangeBucket, seed []byte, jitter float64) *AliasS
 	}
 
 	return &AliasSampler{
-		buckets: adj,
-		prob:    prob,
-		alias:   alias,
-		rng:     rng,
+		buckets:     adj,
+		weights:     weights,
+		totalWeight: total,
+		prob:        prob,
+		alias:       alias,
+		rng:         rng,
 	}
 }
 
@@ -140,21 +144,64 @@ func (s *AliasSampler) MaxVal() int {
 	return maxV
 }
 
+// BucketCount returns the number of buckets in the sampler.
+func (s *AliasSampler) BucketCount() int {
+	return len(s.buckets)
+}
+
+// BucketIndexFor returns the index of the bucket containing wireLen,
+// or the nearest bucket by center distance if none strictly contains it.
+func (s *AliasSampler) BucketIndexFor(wireLen int) int {
+	if len(s.buckets) == 0 {
+		return 0
+	}
+	for i, b := range s.buckets {
+		if wireLen >= b.Min && wireLen <= b.Max {
+			return i
+		}
+	}
+	bestIdx := 0
+	bestDist := 1 << 30
+	for i, b := range s.buckets {
+		center := (b.Min + b.Max) / 2
+		d := center - wireLen
+		if d < 0 {
+			d = -d
+		}
+		if d < bestDist {
+			bestDist = d
+			bestIdx = i
+		}
+	}
+	return bestIdx
+}
+
 // SampleRange samples a wire length within [minWireLen, maxWireLen] from qualifying buckets
 // weighted by each bucket's empirical weight multiplied by its intersection overlap ratio.
 // Returns (0, false) if no bucket intersects [minWireLen, maxWireLen].
 func (s *AliasSampler) SampleRange(minWireLen, maxWireLen int) (int, bool) {
+	v, _, ok := s.SampleRangeWithDeficit(minWireLen, maxWireLen, nil, 0)
+	return v, ok
+}
+
+// SampleRangeWithDeficit samples within [minWireLen, maxWireLen] using overlap-weighted
+// bucket probabilities modulated by each bucket's empirical CDF deficit (targetShare - actualShare)
+// so short traces converge rapidly toward the target SNI's overall record distribution.
+func (s *AliasSampler) SampleRangeWithDeficit(minWireLen, maxWireLen int, emittedCounts []int, totalEmitted int) (val int, bucketIdx int, ok bool) {
 	if maxWireLen < minWireLen {
-		return 0, false
+		return 0, 0, false
 	}
+	useDeficit := totalEmitted >= 4 && len(emittedCounts) == len(s.buckets) && s.totalWeight > 0
+
 	type candidate struct {
+		idx  int
 		effW float64
 		lo   int
 		hi   int
 	}
 	var eligible []candidate
 	total := 0.0
-	for _, b := range s.buckets {
+	for i, b := range s.buckets {
 		if b.Max < minWireLen || b.Min > maxWireLen {
 			continue
 		}
@@ -171,15 +218,30 @@ func (s *AliasSampler) SampleRange(minWireLen, maxWireLen int) (int, bool) {
 			span = 1
 		}
 		overlap := float64(hi-lo+1) / float64(span)
-		w := b.Weight * overlap
+		w := b.Weight
+		if i < len(s.weights) && s.weights[i] > 0 {
+			w = s.weights[i]
+		}
+		w *= overlap
+		if useDeficit {
+			targetShare := s.weights[i] / s.totalWeight
+			actualShare := float64(emittedCounts[i]) / float64(totalEmitted)
+			mult := 1.0 + 2.5*(targetShare-actualShare)
+			if mult < 0.15 {
+				mult = 0.15
+			} else if mult > 3.5 {
+				mult = 3.5
+			}
+			w *= mult
+		}
 		if w <= 0 {
 			w = 1e-9
 		}
-		eligible = append(eligible, candidate{effW: w, lo: lo, hi: hi})
+		eligible = append(eligible, candidate{idx: i, effW: w, lo: lo, hi: hi})
 		total += w
 	}
 	if len(eligible) == 0 {
-		return 0, false
+		return 0, 0, false
 	}
 	r := s.rng.Float64() * total
 	acc := 0.0
@@ -192,9 +254,9 @@ func (s *AliasSampler) SampleRange(minWireLen, maxWireLen int) (int, bool) {
 		}
 	}
 	if chosen.hi <= chosen.lo {
-		return chosen.lo, true
+		return chosen.lo, chosen.idx, true
 	}
-	return chosen.lo + s.rng.IntN(chosen.hi-chosen.lo+1), true
+	return chosen.lo + s.rng.IntN(chosen.hi-chosen.lo+1), chosen.idx, true
 }
 
 // SampleAtLeast samples a wire length >= minWireLen from qualifying buckets weighted

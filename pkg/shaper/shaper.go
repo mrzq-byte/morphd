@@ -331,7 +331,7 @@ func (sc *ShapedConn) readLoop() {
 			if sawData {
 				sc.mu.Lock()
 				sc.sm.onRealRecv()
-				sendWU := sc.sm.onRecvDataRecord()
+				sendWU := sc.sm.onRecvDataRecord(n)
 				wuWire := 0
 				if sendWU {
 					wuWire = sc.sm.sampleC2SControlWireLen()
@@ -509,7 +509,11 @@ func (sc *ShapedConn) writeLoop() {
 			if pending == 0 {
 				continue
 			}
-			if sc.cfg.Mode == ModePassthru || pending >= 12000 || sc.queue.HasControl() && pending >= 64 {
+			sc.mu.Lock()
+			bulkThresh := sc.sm.bulkFlushThreshold()
+			d := sc.sm.sampleCoalesceDelayFor(pending)
+			sc.mu.Unlock()
+			if sc.cfg.Mode == ModePassthru || pending >= bulkThresh {
 				stopTimer(coalesceTimer, &coalesceCh)
 				flushed, err := sc.flushBurst()
 				if err != nil {
@@ -520,9 +524,6 @@ func (sc *ShapedConn) writeLoop() {
 				continue
 			}
 			if coalesceCh == nil {
-				sc.mu.Lock()
-				d := sc.sm.sampleCoalesceDelay()
-				sc.mu.Unlock()
 				if coalesceTimer == nil {
 					coalesceTimer = time.NewTimer(d)
 				} else {
@@ -547,7 +548,7 @@ func (sc *ShapedConn) writeLoop() {
 				continue
 			}
 			sc.mu.Lock()
-			inBootOrEmpty := sc.sm.state == StateBootstrap || sc.sm.realBytesSent < 4096
+			inBootOrEmpty := sc.sm.shouldArmTTFB()
 			delay := sc.sm.sampleTTFBDelay()
 			sc.mu.Unlock()
 			if inBootOrEmpty {

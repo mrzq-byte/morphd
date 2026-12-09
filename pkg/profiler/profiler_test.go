@@ -86,6 +86,48 @@ func TestAliasSamplerSampleRangeAndMaxVal(t *testing.T) {
 	}
 }
 
+func TestAliasSamplerDeficitConvergence(t *testing.T) {
+	buckets := []RangeBucket{
+		{Min: 100, Max: 100, Weight: 0.50},
+		{Min: 1000, Max: 1000, Weight: 0.50},
+	}
+	sGuided := NewAliasSampler(buckets, []byte("deficit-seed"), 0)
+	sUnguided := NewAliasSampler(buckets, []byte("deficit-seed"), 0)
+
+	// Start both runs from a heavily skewed initial history (10 draws in bucket 0, 0 in bucket 1).
+	guidedCounts := []int{10, 0}
+	unguidedCounts := []int{10, 0}
+	totalG, totalU := 10, 10
+	for i := 0; i < 30; i++ {
+		_, bIdx, ok := sGuided.SampleRangeWithDeficit(23, 16406, guidedCounts, totalG)
+		if !ok {
+			t.Fatalf("guided sample failed")
+		}
+		guidedCounts[bIdx]++
+		totalG++
+
+		val, ok := sUnguided.SampleRange(23, 16406)
+		if !ok {
+			t.Fatalf("unguided sample failed")
+		}
+		unguidedCounts[sUnguided.BucketIndexFor(val)]++
+		totalU++
+	}
+
+	gErr := float64(guidedCounts[0]-guidedCounts[1]) / float64(totalG)
+	if gErr < 0 {
+		gErr = -gErr
+	}
+	uErr := float64(unguidedCounts[0]-unguidedCounts[1]) / float64(totalU)
+	if uErr < 0 {
+		uErr = -uErr
+	}
+	if gErr >= uErr {
+		t.Fatalf("expected deficit-guided sampling to converge tighter than unguided (guided err=%.3f %v vs unguided err=%.3f %v)",
+			gErr, guidedCounts, uErr, unguidedCounts)
+	}
+}
+
 func TestProfileJSONRoundTrip(t *testing.T) {
 	prof := DefaultAppleProfile()
 	p := filepath.Join(t.TempDir(), "apple_profile.json")

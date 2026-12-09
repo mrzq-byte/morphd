@@ -180,6 +180,19 @@ func TestLiveEvaluationAgainstApple(t *testing.T) {
 		t.Fatalf("expected SNIMorph S2C KS < 0.35 and < RawREALITY, got %.3f vs %.3f",
 			rep.SNIMorph.KSDistanceS2C, rep.RawREALITY.KSDistanceS2C)
 	}
+	if rep.SNIMorph.C2SCount >= 68 {
+		t.Fatalf("expected reduced C2S record count < 68, got %d", rep.SNIMorph.C2SCount)
+	}
+	if rep.SNIMorph.S2CCount > 90 {
+		t.Fatalf("expected reduced S2C record count <= 90, got %d", rep.SNIMorph.S2CCount)
+	}
+	if rep.SNIMorph.Wasserstein1S2C >= rep.RawREALITY.Wasserstein1S2C*0.65 {
+		t.Fatalf("expected SNIMorph S2C W1 < 0.65*RawREALITY, got %.1f vs %.1f",
+			rep.SNIMorph.Wasserstein1S2C, rep.RawREALITY.Wasserstein1S2C)
+	}
+	if rep.SNIMorph.EnvExceedRate > 0 {
+		t.Fatalf("expected 0.0%% envelope exceedance, got %.2f%%", rep.SNIMorph.EnvExceedRate*100)
+	}
 }
 
 func TestMultiSNIEnvelopeAndSizeDecorrelation(t *testing.T) {

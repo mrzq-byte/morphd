@@ -31,7 +31,7 @@ flowchart LR
 
 | 包路径 | 职责 |
 | :--- | :--- |
-| `pkg/profiler` | 使用 `uTLS Chrome` 绕开高层抽象直接探测目标 SNI 的裸 HTTP/2 帧/TLS 记录分布，提取 `BootstrapC2S/S2C`、重叠加权长度桶（`AliasSampler`）、控制帧尺寸、`TTFB` 与 `BurstGap` 分位数并导出 JSON。 |
+| `pkg/profiler` | 使用 `uTLS Chrome` 绕开高层抽象直接探测目标 SNI 的裸 HTTP/2 帧/TLS 记录分布，提取 `BootstrapC2S/S2C`、重叠加权与经验 CDF 缺口追踪采样器（`SampleRangeWithDeficit`）、控制帧尺寸、`TTFB` 与 `BurstGap` 分位数并导出 JSON。 |
 | `pkg/framing` | 内层轻量二进制分帧（`FrameAUTH`、`FrameSYN`、`FrameSYNUDP`、`FrameDATA`、`FrameFIN`、`FrameRST`、`FrameACK`、`FramePING`、`FramePAD`、`FrameNOP`），支持任意对齐到 `[23, 16406]` 外层 TLS 记录字节长度，并提供 UDP 报文分片重组。 |
 | `pkg/realityx` | 封装 `xtls/reality` 与 `xtls/utls`，启用 `DynamicRecordSizingDisabled` 锁死外层记录精确切分，支持 `chrome`/`firefox`/`safari`/`ios`/`edge`/`randomized` 指纹切换，确保未认证请求无损回落至 `dest`。 |
 | `pkg/shaper` | 核心整形状态机（`Bootstrap` / `Burst` / `Idle`），实现 FRONT 式首航对齐、覆盖与真包分离的预算控制（消除恒定偏移泄露）、目标 SNI 包络上限锁死、慢上游 TTFB Bridge 掩护、服务端免主动心跳、1:1 交互阻尼及多记录 TCP `CorkConn` 合并。 |
@@ -46,11 +46,11 @@ flowchart LR
 
 使用 `www.apple.com` 作为目标 SNI，在三大对抗负载（`SSH-Interactive` + `TLS-in-TLS 180ms` + `Bulk-8K`）下实测（详见 [EVALUATION.md](EVALUATION.md)）：
 
-| Transport | 完整性 | KS 距离 (C2S / S2C) | W1 距离 (C2S / S2C) | 首航 MAE | 特征长度精确泄露率 | `539B / 8K` 泄露率 | 越界记录率 | 180ms 慢响应 TTFB | 后段最大静默 |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| Target SNI (`www.apple.com`) | PASS | `0.000 / 0.000` | `0.0 / 0.0 B` | `0.0 B` | **0.00%** | **0.00%** | **0.00%** | **20.61 ms** | **21.97 ms** |
-| Unshaped REALITY (Direct Copy) | PASS | `0.438 / 0.464` | `55.8 / 3645.4 B` | `122.0 B` | **90.11%** | **37.36%** | **0.00%** | **181.31 ms** | **0.00 ms** |
-| **REALITY + morphd (`sni-adaptive`)** | **PASS** | **`0.094 / 0.198`** | **`20.8 / 1666.5 B`** | **`2.5 B`** | **0.00%** | **0.00%** | **0.00%** | **20.84 ms** | **24.34 ms** |
+| Transport | 完整性 | C2S/S2C 记录数 | KS 距离 (C2S / S2C) | W1 距离 (C2S / S2C) | 首航 MAE | 特征长度 / `539B,8K` 泄露率 | 越界记录率 | 180ms 慢响应 TTFB | 后段最大静默 | 方向翻转 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Target SNI (`www.apple.com`) | PASS | `18 / 30` | `0.000 / 0.000` | `0.0 / 0.0 B` | `0.0 B` | **2.08% / 0.00%** | **0.00%** | **17.74 ms** | **11.70 ms** | `0.40` |
+| Unshaped REALITY (Direct Copy) | PASS | `30 / 61` | `0.433 / 0.384` | `62.1 / 3236.7 B` | `122.0 B` | **90.11% / 37.36%** | **0.00%** | **181.21 ms** | **0.00 ms** | `0.60` |
+| **REALITY + morphd (`sni-adaptive`)** | **PASS** | **`61 / 88`** | **`0.109 / 0.140`** | **`23.4 / 948.2 B`** | **`3.8 B`** | **2.68% / 0.00%** | **0.00%** | **15.76 ms** | **24.36 ms** | **`0.51`** |
 
 ---
 
