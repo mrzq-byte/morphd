@@ -3,6 +3,7 @@ package eval
 import (
 	"context"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -67,9 +68,14 @@ func TestMultiSNIProfileConvergence(t *testing.T) {
 		defer c1.Close()
 		defer c2.Close()
 
-		var s2cLens []int
+		var (
+			mu      sync.Mutex
+			s2cLens []int
+		)
 		obsSrv := &pipeLenRecorder{Conn: c2, onWrite: func(n int) {
+			mu.Lock()
 			s2cLens = append(s2cLens, n+22)
+			mu.Unlock()
 		}}
 
 		scCli := shaper.NewShapedConn(c1, shaper.Config{Mode: shaper.ModeSNIAdaptive, Profile: prof, IsServer: false, DisableIdlePing: true})
@@ -100,7 +106,12 @@ func TestMultiSNIProfileConvergence(t *testing.T) {
 		_, _ = st.Read(got[:1])
 		time.Sleep(40 * time.Millisecond)
 		st.Close()
-		return s2cLens
+		_ = sessCli.Close()
+		_ = sessSrv.Close()
+		mu.Lock()
+		out := append([]int(nil), s2cLens...)
+		mu.Unlock()
+		return out
 	}
 
 	cfLens := measureS2C(cfProf)
