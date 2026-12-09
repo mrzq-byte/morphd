@@ -39,13 +39,13 @@ func runChromeH2Session(ctx context.Context, conn net.Conn, sni string) error {
 		writeHdr(":authority", sni)
 		writeHdr(":scheme", "https")
 		writeHdr(":path", path)
-		writeHdr("sec-ch-ua", `"Chromium";v="131", "Not_A Brand";v="24"`)
+		writeHdr("sec-ch-ua", `"Chromium";v="155", "Not_A Brand";v="24"`)
 		writeHdr("sec-ch-ua-mobile", "?0")
 		writeHdr("sec-ch-ua-platform", `"Windows"`)
 		if mode == "navigate" {
 			writeHdr("upgrade-insecure-requests", "1")
 		}
-		writeHdr("user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+		writeHdr("user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36")
 		if mode == "navigate" {
 			writeHdr("accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8")
 			writeHdr("sec-fetch-site", "none")

@@ -20,6 +20,7 @@ type PoolConfig struct {
 	MaxConnBytesMax int64
 	MaxConnAgeMin   time.Duration
 	MaxConnAgeMax   time.Duration
+	ReapInterval    time.Duration
 	DialSession     func(ctx context.Context) (*Session, error)
 }
 
@@ -38,6 +39,9 @@ func (c *PoolConfig) normalize() {
 	}
 	if c.MaxConnAgeMax < c.MaxConnAgeMin {
 		c.MaxConnAgeMax = 300 * time.Second
+	}
+	if c.ReapInterval <= 0 {
+		c.ReapInterval = 15 * time.Second
 	}
 }
 
@@ -60,6 +64,8 @@ type Pool struct {
 	dialing        int
 	dialDone       chan struct{}
 	lastBgDialFail time.Time
+	stopCh         chan struct{}
+	stopOnce       sync.Once
 }
 
 // NewPool creates a new connection Pool.
@@ -68,7 +74,12 @@ func NewPool(cfg PoolConfig) (*Pool, error) {
 		return nil, errors.New("mux: PoolConfig.DialSession is required")
 	}
 	cfg.normalize()
-	return &Pool{cfg: cfg}, nil
+	p := &Pool{
+		cfg:    cfg,
+		stopCh: make(chan struct{}),
+	}
+	go p.reapLoop()
+	return p, nil
 }
 
 // OpenStream opens a multiplexed TCP stream to targetAddr across an active session,
@@ -118,6 +129,7 @@ func (p *Pool) ActiveSessionCount() int {
 
 // Close closes all active sessions in the pool.
 func (p *Pool) Close() error {
+	p.stopOnce.Do(func() { close(p.stopCh) })
 	p.mu.Lock()
 	p.closed = true
 	if p.dialDone != nil {
@@ -146,21 +158,7 @@ func (p *Pool) pickOrDial(ctx context.Context) (*Session, error) {
 		}
 
 		// Prune dead or limit-exceeded sessions.
-		kept := p.active[:0]
-		for _, ps := range p.active {
-			if ps.sess.IsClosed() {
-				continue
-			}
-			overBytes := ps.sess.BytesTransferred() >= ps.maxBytes
-			overAge := time.Since(ps.sess.CreatedAt()) >= ps.maxAge
-			if overBytes || overAge {
-				p.rotates++
-				ps.sess.DrainAndCloseWhenIdle()
-				continue
-			}
-			kept = append(kept, ps)
-		}
-		p.active = kept
+		p.pruneLocked()
 
 		needExtraDial := false
 		if len(p.active) > 0 && len(p.active)+p.dialing < p.cfg.MaxConns {
@@ -275,6 +273,41 @@ func (p *Pool) backgroundDial() {
 	}
 	p.active = append(p.active, p.newPooled(sess))
 	p.mu.Unlock()
+}
+
+func (p *Pool) pruneLocked() {
+	kept := p.active[:0]
+	for _, ps := range p.active {
+		if ps.sess.IsClosed() {
+			continue
+		}
+		overBytes := ps.sess.BytesTransferred() >= ps.maxBytes
+		overAge := time.Since(ps.sess.CreatedAt()) >= ps.maxAge
+		if overBytes || overAge {
+			p.rotates++
+			ps.sess.DrainAndCloseWhenIdle()
+			continue
+		}
+		kept = append(kept, ps)
+	}
+	p.active = kept
+}
+
+func (p *Pool) reapLoop() {
+	ticker := time.NewTicker(p.cfg.ReapInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-p.stopCh:
+			return
+		case <-ticker.C:
+			p.mu.Lock()
+			if !p.closed {
+				p.pruneLocked()
+			}
+			p.mu.Unlock()
+		}
+	}
 }
 
 func (p *Pool) retireSession(sess *Session) {

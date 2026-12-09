@@ -135,7 +135,15 @@ type stateMachine struct {
 	alternatingTurns int
 	bridgingUpstream bool
 	bridgeSent       int
+	bridgeStartedAt  time.Time
 }
+
+const (
+	// maxBridgeRecords bounds cover records emitted while waiting on a slow upstream.
+	maxBridgeRecords = 24
+	// bridgeWindow bounds how long post-TTFB bridging continues (covers ~2 trans-oceanic RTTs).
+	bridgeWindow = 450 * time.Millisecond
+)
 
 func newStateMachine(cfg Config) *stateMachine {
 	cfg.normalize()
@@ -377,7 +385,38 @@ func (sm *stateMachine) nextResponseCoverBatch() []int {
 	}
 	sm.bridgingUpstream = true
 	sm.bridgeSent = 0
+	sm.bridgeStartedAt = time.Now()
 	return batch
+}
+
+// bridgeActive reports whether progressive post-TTFB bridging should continue.
+func (sm *stateMachine) bridgeActive() bool {
+	if !sm.bridgingUpstream || sm.cfg.Mode == ModePassthru || sm.bridgeSent >= maxBridgeRecords {
+		return false
+	}
+	return sm.bridgeStartedAt.IsZero() || time.Since(sm.bridgeStartedAt) < bridgeWindow
+}
+
+// sampleBridgeGap draws an inter-record gap from the target SNI's measured burst-gap
+// quantiles so post-TTFB silence matches the real site instead of a fixed 35-65ms cadence.
+func (sm *stateMachine) sampleBridgeGap() time.Duration {
+	q := sm.cfg.Profile.BurstGapMs
+	lo := q.P50
+	if lo < 4 {
+		lo = 4
+	}
+	if lo > 25 {
+		lo = 25
+	}
+	hi := q.P90
+	if hi < lo+6 {
+		hi = lo + 6
+	}
+	if hi > 40 {
+		hi = 40
+	}
+	ms := lo + sm.rng.Float64()*(hi-lo)
+	return time.Duration(ms * float64(time.Millisecond))
 }
 
 func (sm *stateMachine) sampleC2SControlWireLen() int {
@@ -403,7 +442,7 @@ func (sm *stateMachine) sampleS2CHeaderCoverWireLen() int {
 }
 
 func (sm *stateMachine) nextBridgeStep() (targetWire int, delay time.Duration, ok bool) {
-	if !sm.bridgingUpstream || sm.bridgeSent >= 3 || sm.cfg.Mode == ModePassthru {
+	if !sm.bridgeActive() {
 		return 0, 0, false
 	}
 	var cand int
@@ -422,16 +461,14 @@ func (sm *stateMachine) nextBridgeStep() (targetWire int, delay time.Duration, o
 		return 0, 0, false
 	}
 	sm.bridgeSent++
-	ms := 35.0 + sm.rng.Float64()*30.0
-	return cand, time.Duration(ms * float64(time.Millisecond)), true
+	return cand, sm.sampleBridgeGap(), true
 }
 
 func (sm *stateMachine) nextBridgeDelay() (time.Duration, bool) {
-	if !sm.bridgingUpstream || sm.bridgeSent >= 3 || sm.cfg.Mode == ModePassthru {
+	if !sm.bridgeActive() {
 		return 0, false
 	}
-	ms := 35.0 + sm.rng.Float64()*30.0
-	return time.Duration(ms * float64(time.Millisecond)), true
+	return sm.sampleBridgeGap(), true
 }
 
 func (sm *stateMachine) onRealSent() {

@@ -50,7 +50,7 @@ func TestLoadServerAndClientConfigDefaults(t *testing.T) {
 	if cc.Server != "203.0.113.10:23234" || cc.PublicKey != "cafebabe" {
 		t.Fatalf("unexpected ClientConfig values: %+v", cc)
 	}
-	if cc.Socks != "127.0.0.1:10808" || cc.MaxConns != 2 || cc.Mode != "sni-adaptive" {
+	if cc.Socks != "127.0.0.1:10808" || cc.MaxConns != 2 || cc.Mode != "sni-adaptive" || cc.Fingerprint != "chrome" {
 		t.Fatalf("unexpected ClientConfig defaults: %+v", cc)
 	}
 }

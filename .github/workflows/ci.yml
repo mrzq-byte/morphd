@@ -21,8 +21,8 @@ jobs:
       - name: Go Vet
         run: go vet ./...
 
-      - name: Run Unit & Evaluation Tests
-        run: go test -v -p 1 -count=1 ./...
+      - name: Run Offline Unit Tests (-race -short)
+        run: go test -race -short -v -count=1 ./...
 
   build-matrix:
     runs-on: ubuntu-latest

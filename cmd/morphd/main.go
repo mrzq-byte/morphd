@@ -26,7 +26,7 @@ import (
 	"github.com/mrzq-byte/morphd/pkg/xrayadapter"
 )
 
-const version = "v0.2.0"
+const version = "v0.3.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -247,6 +247,7 @@ func cmdClient(args []string) {
 	sid := fs.String("short-id", "", "REALITY ShortId (hex)")
 	morphSeed := fs.String("morph-seed", "", "Optional MorphSeed (hex)")
 	modeStr := fs.String("mode", "sni-adaptive", "Shaper mode: passthru | sni-adaptive | sni-strict")
+	fpStr := fs.String("fp", "chrome", "uTLS ClientHello fingerprint: chrome | firefox | safari | ios | edge | randomized")
 	profPath := fs.String("profile", "", "Optional SNIProfile JSON path")
 	maxConns := fs.Int("max-conns", 2, "Max pooled REALITY sessions")
 	_ = fs.Parse(args)
@@ -298,11 +299,12 @@ func cmdClient(args []string) {
 	prof := loadOrProbeProfile(*profPath, *dest, *sni)
 	dialer, err := xrayadapter.NewDialer(*server, xrayadapter.Options{
 		REALITY: realityx.Config{
-			Dest:       *dest,
-			ServerName: *sni,
-			PublicKey:  *pub,
-			ShortId:    *sid,
-			MorphSeed:  *morphSeed,
+			Dest:        *dest,
+			ServerName:  *sni,
+			PublicKey:   *pub,
+			ShortId:     *sid,
+			MorphSeed:   *morphSeed,
+			Fingerprint: *fpStr,
 		},
 		Profile:  prof,
 		Mode:     shaper.ParseMode(*modeStr),

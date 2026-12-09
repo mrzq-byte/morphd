@@ -10,10 +10,37 @@ import (
 	"testing"
 	"time"
 
+	utls "github.com/xtls/utls"
+
 	"github.com/mrzq-byte/morphd/pkg/wiretap"
 )
 
+func TestParseFingerprint(t *testing.T) {
+	cases := []struct {
+		in   string
+		want utls.ClientHelloID
+	}{
+		{"", utls.HelloChrome_Auto},
+		{"chrome", utls.HelloChrome_Auto},
+		{"CHROME", utls.HelloChrome_Auto},
+		{"firefox", utls.HelloFirefox_Auto},
+		{"safari", utls.HelloSafari_Auto},
+		{"ios", utls.HelloIOS_Auto},
+		{"edge", utls.HelloEdge_Auto},
+		{"randomized", utls.HelloRandomized},
+		{"unknown-fp", utls.HelloChrome_Auto},
+	}
+	for _, tc := range cases {
+		if got := ParseFingerprint(tc.in); got.Client != tc.want.Client || got.Version != tc.want.Version {
+			t.Errorf("ParseFingerprint(%q) = %v, want %v", tc.in, got, tc.want)
+		}
+	}
+}
+
 func TestREALITYHandshakeAndFallbackAgainstApple(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping live network test in -short mode")
+	}
 	privHex, pubHex, sidHex, err := GenerateKeys()
 	if err != nil {
 		t.Fatalf("GenerateKeys: %v", err)

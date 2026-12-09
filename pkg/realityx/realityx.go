@@ -11,7 +11,6 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/sha512"
-	gotls "crypto/tls"
 	"crypto/x509"
 	"encoding/binary"
 	"encoding/hex"
@@ -19,14 +18,11 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"net/http"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/xtls/reality"
 	utls "github.com/xtls/utls"
-	"golang.org/x/net/http2"
 )
 
 // Config holds parameters for REALITY client and server setup.
@@ -35,9 +31,30 @@ type Config struct {
 	ServerName string
 	PrivateKey string // 32-byte X25519 key in hex
 	PublicKey  string // 32-byte X25519 key in hex
-	ShortId    string // up to 8 bytes in hex (16 hex chars)
-	MorphSeed  string // optional hex seed for shaper perturbation
-	Show       bool
+	ShortId     string // up to 8 bytes in hex (16 hex chars)
+	MorphSeed   string // optional hex seed for shaper perturbation
+	Fingerprint string // uTLS fingerprint: chrome | firefox | safari | ios | edge | randomized
+	Show        bool
+}
+
+// ParseFingerprint maps a user-friendly fingerprint name to a uTLS ClientHelloID.
+func ParseFingerprint(name string) utls.ClientHelloID {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "", "chrome", "auto":
+		return utls.HelloChrome_Auto
+	case "firefox":
+		return utls.HelloFirefox_Auto
+	case "safari":
+		return utls.HelloSafari_Auto
+	case "ios":
+		return utls.HelloIOS_Auto
+	case "edge":
+		return utls.HelloEdge_Auto
+	case "randomized", "random":
+		return utls.HelloRandomized
+	default:
+		return utls.HelloChrome_Auto
+	}
 }
 
 // GenerateKeys creates a fresh X25519 keypair and 8-byte ShortId encoded as hex strings.
@@ -150,8 +167,9 @@ func AcceptREALITY(ctx context.Context, rawConn net.Conn, rCfg *reality.Config) 
 	return reality.Server(ctx, rawConn, rCfg)
 }
 
-// DialREALITY performs the REALITY client handshake over rawConn using uTLS HelloChrome_Auto
-// with DynamicRecordSizingDisabled=true, returning the authenticated *utls.UConn and AuthKey.
+// DialREALITY performs the REALITY client handshake over rawConn using the configured uTLS
+// fingerprint (defaulting to HelloChrome_Auto) with DynamicRecordSizingDisabled=true,
+// returning the authenticated *utls.UConn and AuthKey.
 func DialREALITY(ctx context.Context, rawConn net.Conn, cfg *Config) (*utls.UConn, []byte, error) {
 	pub, err := ParsePublicKey(cfg.PublicKey)
 	if err != nil {
@@ -213,7 +231,7 @@ func DialREALITY(ctx context.Context, rawConn net.Conn, cfg *Config) (*utls.UCon
 		},
 	}
 
-	uConn := utls.UClient(rawConn, utlsCfg, utls.HelloChrome_Auto)
+	uConn := utls.UClient(rawConn, utlsCfg, ParseFingerprint(cfg.Fingerprint))
 	if err := uConn.BuildHandshakeState(); err != nil {
 		return nil, nil, fmt.Errorf("realityx: BuildHandshakeState failed: %w", err)
 	}
@@ -261,23 +279,9 @@ func DialREALITY(ctx context.Context, rawConn net.Conn, cfg *Config) (*utls.UCon
 		return nil, nil, err
 	}
 	if !verified {
-		// Mimic REALITY client fallback behavior briefly if a real cert was received (MITM/probe).
+		// Briefly mimic a normal client drain before closing when a real cert was returned (MITM/probe).
 		go func() {
-			var once sync.Once
-			client := &http.Client{
-				Timeout: 4 * time.Second,
-				Transport: &http2.Transport{
-					DialTLSContext: func(ctx context.Context, network, addr string, _ *gotls.Config) (net.Conn, error) {
-						var picked net.Conn
-						once.Do(func() { picked = uConn })
-						if picked == nil {
-							return nil, errors.New("exhausted")
-						}
-						return picked, nil
-					},
-				},
-			}
-			_ = client
+			_ = uConn.SetReadDeadline(time.Now().Add(4 * time.Second))
 			_, _ = io.Copy(io.Discard, io.LimitReader(uConn, 1024))
 			_ = uConn.Close()
 		}()

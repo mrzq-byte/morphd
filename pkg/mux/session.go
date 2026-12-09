@@ -16,10 +16,11 @@ import (
 )
 
 const (
-	DefaultStreamWindow = 512 * 1024
-	StreamAckThreshold  = 128 * 1024
-	MaxStreamRecvBuffer = 2 * 1024 * 1024
-	maxWriteChunkSize   = 32 * 1024
+	DefaultStreamWindow         = 512 * 1024
+	StreamAckThreshold          = 128 * 1024
+	MaxStreamRecvBuffer         = 2 * 1024 * 1024
+	DefaultMaxConcurrentStreams = 256
+	maxWriteChunkSize           = 32 * 1024
 )
 
 var (
@@ -43,6 +44,7 @@ type SessionConfig struct {
 	DisableFlowCtrl  bool
 	InitialWindow    int64
 	MaxStreamRecvBuf int
+	MaxStreams       int // >0 caps concurrent inbound streams; 0 uses DefaultMaxConcurrentStreams on server; <0 unlimited
 }
 
 // Session multiplexes many logical Streams over a single ShapedConn.
@@ -53,6 +55,7 @@ type Session struct {
 	flowCtrl   bool
 	initWindow int64
 	maxRecvBuf int
+	maxStreams int
 
 	mu         sync.Mutex
 	streams    map[uint16]*Stream
@@ -84,6 +87,10 @@ func NewSessionWithConfig(sc *shaper.ShapedConn, cfg SessionConfig) *Session {
 	if maxBuf <= 0 {
 		maxBuf = MaxStreamRecvBuffer
 	}
+	maxStreams := cfg.MaxStreams
+	if cfg.IsServer && maxStreams == 0 {
+		maxStreams = DefaultMaxConcurrentStreams
+	}
 	authed := !cfg.IsServer || !cfg.RequireAuth || len(cfg.AuthSecret) == 0
 
 	s := &Session{
@@ -93,6 +100,7 @@ func NewSessionWithConfig(sc *shaper.ShapedConn, cfg SessionConfig) *Session {
 		flowCtrl:   !cfg.DisableFlowCtrl,
 		initWindow: initWin,
 		maxRecvBuf: maxBuf,
+		maxStreams: maxStreams,
 		streams:    make(map[uint16]*Stream),
 		authed:     authed,
 		acceptCh:   make(chan AcceptResult, 64),
@@ -322,6 +330,11 @@ func (s *Session) dispatchLoop() {
 			}
 			if _, exists := s.streams[f.StreamID]; exists {
 				s.mu.Unlock()
+				continue
+			}
+			if s.maxStreams > 0 && len(s.streams) >= s.maxStreams {
+				s.mu.Unlock()
+				_ = s.sc.EnqueueControl(framing.Frame{Type: framing.FrameRST, StreamID: f.StreamID})
 				continue
 			}
 			st := newStream(s, f.StreamID, s.initWindow)

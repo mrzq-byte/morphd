@@ -255,8 +255,8 @@ func TestShaperMasks2RTTUpstreamTTFB(t *testing.T) {
 	if firstHeaderLatency == 0 || firstHeaderLatency >= 100*time.Millisecond {
 		t.Fatalf("expected server >=120B cover record within <100ms (SNI TTFB window), got %v (writes=%+v)", firstHeaderLatency, writes)
 	}
-	if maxPostTTFBGap >= 110*time.Millisecond {
-		t.Fatalf("expected progressive bridge pacing to keep post-TTFB gap <110ms, got %v (writes=%+v)", maxPostTTFBGap, writes)
+	if maxPostTTFBGap >= 60*time.Millisecond {
+		t.Fatalf("expected profile-driven bridge pacing to keep post-TTFB gap <60ms, got %v (writes=%+v)", maxPostTTFBGap, writes)
 	}
 	t.Logf("180ms upstream delay masked: first >=120B S2C at %v, max post-TTFB gap %v (%d S2C records)",
 		firstHeaderLatency, maxPostTTFBGap, len(writes))

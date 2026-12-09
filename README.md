@@ -33,9 +33,9 @@ flowchart LR
 | :--- | :--- |
 | `pkg/profiler` | 使用 `uTLS Chrome` 绕开高层抽象直接探测目标 SNI 的裸 HTTP/2 帧/TLS 记录分布，提取 `BootstrapC2S/S2C`、重叠加权长度桶（`AliasSampler`）、控制帧尺寸、`TTFB` 与 `BurstGap` 分位数并导出 JSON。 |
 | `pkg/framing` | 内层轻量二进制分帧（`FrameAUTH`、`FrameSYN`、`FrameSYNUDP`、`FrameDATA`、`FrameFIN`、`FrameRST`、`FrameACK`、`FramePING`、`FramePAD`、`FrameNOP`），支持任意对齐到 `[23, 16406]` 外层 TLS 记录字节长度，并提供 UDP 报文分片重组。 |
-| `pkg/realityx` | 封装 `xtls/reality` 与 `xtls/utls`，启用 `DynamicRecordSizingDisabled` 锁死外层记录精确切分，禁用主动 SessionTicket 干扰，确保未认证请求无损回落至 `dest`。 |
+| `pkg/realityx` | 封装 `xtls/reality` 与 `xtls/utls`，启用 `DynamicRecordSizingDisabled` 锁死外层记录精确切分，支持 `chrome`/`firefox`/`safari`/`ios`/`edge`/`randomized` 指纹切换，确保未认证请求无损回落至 `dest`。 |
 | `pkg/shaper` | 核心整形状态机（`Bootstrap` / `Burst` / `Idle`），实现 FRONT 式首航对齐、慢上游渐进式 TTFB Bridge 掩护、1:1 交互乒乓阻尼及多记录 TCP Writev/Cork 合并（`CorkConn`）。 |
-| `pkg/mux` | N-to-M 多路复用连接池：支持 `Singleflight` 冷启动并发建连合并、带时间戳与 `ReplayFilter` 防重放的 `FrameAUTH` 会话鉴权、单流 `512 KiB` 滑动窗口流控背压，以及基于字节/存活时间的随机轮换。 |
+| `pkg/mux` | N-to-M 多路复用连接池：支持 `Singleflight` 冷启动并发建连合并、后台闲置会话定时回收（`reapLoop`）、服务端并发流数上限保护、防重放 `FrameAUTH` 会话鉴权与单流 `512 KiB` 滑动窗口流控背压。 |
 | `pkg/netguard` | 客户端目标防回环校验（拦截指向隧道服务端自身 IP:Port 的 TCP/UDP 请求）与服务端抗 SSRF 解析拨号（默认拦截 `127.0.0.0/8`、RFC1918 私网、链路本地、`100.64.0.0/10` 等非公网地址）。 |
 | `pkg/xrayadapter` | 对接 Xray-core 习惯的 `Dialer` / `Listener` 适配器（基于 HKDF 派生会话 MorphSeed）。 |
 | `pkg/eval` | 对比实验引擎：内置 SSH 交互、TLS-in-TLS 180ms 慢响应、Bulk-8K 三大对抗负载，量化输出 KS/Wasserstein-1 距离、签名精确泄露率与 TTFB 掩护效果。 |
@@ -46,11 +46,11 @@ flowchart LR
 
 使用 `www.apple.com` 作为目标 SNI，在三大对抗负载（`SSH-Interactive` + `TLS-in-TLS 180ms` + `Bulk-8K`）下实测（详见 [EVALUATION.md](EVALUATION.md)）：
 
-| Transport | 完整性 | KS 距离 (C2S / S2C) | W1 距离 (C2S / S2C) | 首航 MAE | 特征长度精确泄露率 | `539B / 8K` 泄露率 | 180ms 慢响应 TTFB |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| Target SNI (`www.apple.com`) | PASS | `0.000 / 0.000` | `0.0 / 0.0 B` | `0.0 B` | **0.00%** | **0.00%** | **11.34 ms** |
-| Unshaped REALITY (Direct Copy) | PASS | `0.433 / 0.305` | `64.3 / 3080.6 B` | `122.0 B` | **91.11%** | **37.78%** | **181.13 ms** |
-| **REALITY + morphd (`sni-adaptive`)** | **PASS** | **`0.064 / 0.249`** | **`11.2 / 2233.9 B`** | **`27.5 B`** | **0.00%** | **0.00%** | **9.29 ms** |
+| Transport | 完整性 | KS 距离 (C2S / S2C) | W1 距离 (C2S / S2C) | 首航 MAE | 特征长度精确泄露率 | `539B / 8K` 泄露率 | 180ms 慢响应 TTFB | 后段最大静默 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Target SNI (`www.apple.com`) | PASS | `0.000 / 0.000` | `0.0 / 0.0 B` | `0.0 B` | **2.13%** | **0.00%** | **13.87 ms** | **16.84 ms** |
+| Unshaped REALITY (Direct Copy) | PASS | `0.433 / 0.397` | `62.1 / 3245.8 B` | `122.0 B` | **90.11%** | **37.36%** | **181.24 ms** | **0.00 ms** |
+| **REALITY + morphd (`sni-adaptive`)** | **PASS** | **`0.062 / 0.260`** | **`13.4 / 1165.8 B`** | **`1.2 B`** | **2.67%** | **0.00%** | **14.06 ms** | **17.59 ms** |
 
 ---
 
@@ -89,13 +89,15 @@ go build -trimpath -ldflags="-s -w" -o morphd ./cmd/morphd
 ./morphd client -c client.json
 ```
 
-> 仍支持命令行 flag 覆盖配置文件中的任意字段，例如 `./morphd client -c client.json -mode sni-strict -socks 127.0.0.1:10809`。
+> 仍支持命令行 flag 覆盖配置文件中的任意字段，例如 `./morphd client -c client.json -mode sni-strict -fp firefox -socks 127.0.0.1:10809`。
 
-### 4. 客户端模式说明 (`-mode`)
+### 4. 客户端模式与指纹说明 (`-mode` / `-fp`)
 
-- `sni-adaptive`（默认推荐）：严格对齐首航与分布，按 40% 冗余上限自适应控制带宽开销，兼顾抗检测与日常吞吐。
-- `sni-strict`：更高填充比例上限（65%）并启用前加载封面帧与 `BurstGap` 节拍，适合极高对抗环境。
-- `passthru`：关闭长度与时序整形直通模式，仅用于基准排障或裸延迟对比测速。
+- **整形模式 (`-mode`)**：
+  - `sni-adaptive`（默认推荐）：严格对齐首航与分布，按 40% 冗余上限自适应控制带宽开销，兼顾抗检测与日常吞吐。
+  - `sni-strict`：更高填充比例上限（65%）并启用前加载封面帧与 `BurstGap` 节拍，适合极高对抗环境。
+  - `passthru`：关闭长度与时序整形直通模式，仅用于基准排障或裸延迟对比测速。
+- **TLS 握手指纹 (`-fp` / `fingerprint`)**：支持 `chrome`（默认，对应 Chrome Auto）、`firefox`、`safari`、`ios`、`edge`、`randomized`。
 
 ---
 

@@ -29,9 +29,10 @@ type ClientConfig struct {
 	PublicKey string `json:"public_key"`
 	ShortId   string `json:"short_id"`
 	MorphSeed string `json:"morph_seed"`
-	Mode      string `json:"mode"`
-	Profile   string `json:"profile"`
-	MaxConns  int    `json:"max_conns"`
+	Mode        string `json:"mode"`
+	Fingerprint string `json:"fingerprint"`
+	Profile     string `json:"profile"`
+	MaxConns    int    `json:"max_conns"`
 }
 
 // DefaultServerConfig returns a ServerConfig populated with safe defaults.
@@ -55,8 +56,9 @@ func DefaultClientConfig() ClientConfig {
 		Socks:    "127.0.0.1:10808",
 		SNI:      "www.apple.com",
 		Dest:     "www.apple.com:443",
-		Mode:     "sni-adaptive",
-		MaxConns: 2,
+		Mode:        "sni-adaptive",
+		Fingerprint: "chrome",
+		MaxConns:    2,
 	}
 }
 
@@ -99,6 +101,9 @@ func LoadClientConfig(path string) (ClientConfig, error) {
 	}
 	if cfg.Mode == "" {
 		cfg.Mode = "sni-adaptive"
+	}
+	if cfg.Fingerprint == "" {
+		cfg.Fingerprint = "chrome"
 	}
 	if cfg.Socks == "" {
 		cfg.Socks = "127.0.0.1:10808"

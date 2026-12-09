@@ -78,6 +78,9 @@ func TestProfileJSONRoundTrip(t *testing.T) {
 }
 
 func TestProbeAppleSNILive(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping live network test in -short mode")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 

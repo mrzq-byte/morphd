@@ -498,3 +498,166 @@ func TestPoolExtraDialFailureFallsBackToExistingSession(t *testing.T) {
 		t.Fatalf("expected background extra dial to run, dials=%d", dials.Load())
 	}
 }
+
+func TestPoolReapsExpiredIdleSessions(t *testing.T) {
+	prof := profiler.DefaultAppleProfile()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	defer ln.Close()
+
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(raw net.Conn) {
+				sc := shaper.NewShapedConn(raw, shaper.Config{Mode: shaper.ModePassthru, Profile: prof, IsServer: true, DisableIdlePing: true})
+				sess := NewSession(sc, true)
+				defer sess.Close()
+				for {
+					st, _, err := sess.AcceptStream()
+					if err != nil {
+						return
+					}
+					go func(s *Stream) {
+						defer s.Close()
+						_, _ = io.Copy(s, s)
+					}(st)
+				}
+			}(c)
+		}
+	}()
+
+	pool, err := NewPool(PoolConfig{
+		MaxConns:      1,
+		MaxConnAgeMin: 60 * time.Millisecond,
+		MaxConnAgeMax: 60 * time.Millisecond,
+		ReapInterval:  20 * time.Millisecond,
+		DialSession: func(ctx context.Context) (*Session, error) {
+			raw, err := net.DialTimeout("tcp", ln.Addr().String(), 5*time.Second)
+			if err != nil {
+				return nil, err
+			}
+			sc := shaper.NewShapedConn(raw, shaper.Config{Mode: shaper.ModePassthru, Profile: prof, DisableIdlePing: true})
+			return NewSession(sc, false), nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPool: %v", err)
+	}
+	defer pool.Close()
+
+	st, err := pool.OpenStream(context.Background(), "reap.test:443")
+	if err != nil {
+		t.Fatalf("OpenStream: %v", err)
+	}
+	if _, err := st.Write([]byte("ping")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	buf := make([]byte, 4)
+	if _, err := io.ReadFull(st, buf); err != nil {
+		t.Fatalf("ReadFull: %v", err)
+	}
+	_ = st.Close()
+
+	if pool.ActiveSessionCount() != 1 {
+		t.Fatalf("expected 1 active session right after OpenStream, got %d", pool.ActiveSessionCount())
+	}
+
+	// Wait with ZERO OpenStream calls; background reaper must prune and rotate the aged session.
+	time.Sleep(200 * time.Millisecond)
+
+	if got := pool.ActiveSessionCount(); got != 0 {
+		t.Fatalf("expected reaper to prune idle aged session to 0, got %d", got)
+	}
+	if got := pool.RotateCount(); got < 1 {
+		t.Fatalf("expected RotateCount >= 1 after reaping idle aged session, got %d", got)
+	}
+}
+
+func TestSessionEnforcesMaxStreamsCap(t *testing.T) {
+	prof := profiler.DefaultAppleProfile()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	defer ln.Close()
+
+	go func() {
+		raw, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		sc := shaper.NewShapedConn(raw, shaper.Config{Mode: shaper.ModePassthru, Profile: prof, IsServer: true, DisableIdlePing: true})
+		sess := NewSessionWithConfig(sc, SessionConfig{
+			IsServer:   true,
+			MaxStreams: 2,
+		})
+		defer sess.Close()
+		for {
+			st, _, err := sess.AcceptStream()
+			if err != nil {
+				return
+			}
+			go func(s *Stream) {
+				defer s.Close()
+				_, _ = io.Copy(s, s)
+			}(st)
+		}
+	}()
+
+	raw, err := net.DialTimeout("tcp", ln.Addr().String(), 5*time.Second)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	sc := shaper.NewShapedConn(raw, shaper.Config{Mode: shaper.ModePassthru, Profile: prof, DisableIdlePing: true})
+	sess := NewSession(sc, false)
+	defer sess.Close()
+
+	st1, err := sess.OpenStream("s1.test:443")
+	if err != nil {
+		t.Fatalf("OpenStream 1: %v", err)
+	}
+	defer st1.Close()
+	st2, err := sess.OpenStream("s2.test:443")
+	if err != nil {
+		t.Fatalf("OpenStream 2: %v", err)
+	}
+	defer st2.Close()
+
+	// Ensure streams 1 & 2 are established on the server before opening stream 3.
+	for idx, st := range []*Stream{st1, st2} {
+		msg := []byte(fmt.Sprintf("ok-%d", idx))
+		if _, err := st.Write(msg); err != nil {
+			t.Fatalf("Write stream %d: %v", idx+1, err)
+		}
+		got := make([]byte, len(msg))
+		if _, err := io.ReadFull(st, got); err != nil {
+			t.Fatalf("ReadFull stream %d: %v", idx+1, err)
+		}
+	}
+
+	st3, err := sess.OpenStream("s3.test:443")
+	if err != nil {
+		t.Fatalf("OpenStream 3: %v", err)
+	}
+	defer st3.Close()
+
+	_ = st3.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 16)
+	if _, err := st3.Read(buf); !errors.Is(err, ErrStreamReset) {
+		t.Fatalf("expected 3rd stream over cap=2 to receive ErrStreamReset, got %v", err)
+	}
+
+	// Verify session remains healthy for existing streams 1 and 2.
+	if _, err := st1.Write([]byte("still-alive")); err != nil {
+		t.Fatalf("Write stream 1 after cap reject: %v", err)
+	}
+	alive := make([]byte, len("still-alive"))
+	if _, err := io.ReadFull(st1, alive); err != nil || string(alive) != "still-alive" {
+		t.Fatalf("expected stream 1 to keep echoing, got (%q, %v)", alive, err)
+	}
+}

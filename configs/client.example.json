@@ -7,6 +7,7 @@
   "short_id": "<16-hex-short-id-from-morphd-keygen>",
   "morph_seed": "<32-hex-morph-seed-from-morphd-keygen>",
   "mode": "sni-adaptive",
+  "fingerprint": "chrome",
   "profile": "sni_profile.json",
   "max_conns": 2
 }

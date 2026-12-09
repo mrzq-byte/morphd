@@ -128,6 +128,9 @@ func (p *pipeLenRecorder) Write(b []byte) (int, error) {
 }
 
 func TestLiveEvaluationAgainstApple(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping live network test in -short mode")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
