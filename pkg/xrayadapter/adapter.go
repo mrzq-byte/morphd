@@ -85,6 +85,7 @@ func WrapServerConnWithCork(rConn *reality.Conn, opts Options, corker shaper.Cor
 		IsServer:        true,
 		Seed:            DeriveSessionSeed(rConn.AuthKey, opts.REALITY.MorphSeed),
 		Corker:          corker,
+		DisableIdlePing: true,
 		ReadIdleTimeout: serverReadIdleTimeout,
 	})
 }

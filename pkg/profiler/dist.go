@@ -126,41 +126,60 @@ func (s *AliasSampler) Sample() int {
 	return b.Min + s.rng.IntN(b.Max-b.Min+1)
 }
 
-// SampleAtLeast samples a wire length >= minWireLen from qualifying buckets weighted
-// by each bucket's empirical weight multiplied by its valid overlap ratio above minWireLen
-// (preventing artificial pileup at clipped bucket edges).
-func (s *AliasSampler) SampleAtLeast(minWireLen int) int {
-	if minWireLen > 16406 {
-		return 16406
+// MaxVal returns the largest upper bound across all sampler buckets, clamped to [23, 16406].
+func (s *AliasSampler) MaxVal() int {
+	maxV := 23
+	for _, b := range s.buckets {
+		if b.Max > maxV {
+			maxV = b.Max
+		}
+	}
+	if maxV > 16406 {
+		maxV = 16406
+	}
+	return maxV
+}
+
+// SampleRange samples a wire length within [minWireLen, maxWireLen] from qualifying buckets
+// weighted by each bucket's empirical weight multiplied by its intersection overlap ratio.
+// Returns (0, false) if no bucket intersects [minWireLen, maxWireLen].
+func (s *AliasSampler) SampleRange(minWireLen, maxWireLen int) (int, bool) {
+	if maxWireLen < minWireLen {
+		return 0, false
 	}
 	type candidate struct {
-		idx  int
 		effW float64
 		lo   int
+		hi   int
 	}
 	var eligible []candidate
 	total := 0.0
-	for i, b := range s.buckets {
-		if b.Max < minWireLen {
+	for _, b := range s.buckets {
+		if b.Max < minWireLen || b.Min > maxWireLen {
 			continue
 		}
 		lo := b.Min
 		if lo < minWireLen {
 			lo = minWireLen
 		}
-		overlap := 1.0
-		if b.Max > b.Min {
-			overlap = float64(b.Max-lo+1) / float64(b.Max-b.Min+1)
+		hi := b.Max
+		if hi > maxWireLen {
+			hi = maxWireLen
 		}
+		span := b.Max - b.Min + 1
+		if span < 1 {
+			span = 1
+		}
+		overlap := float64(hi-lo+1) / float64(span)
 		w := b.Weight * overlap
 		if w <= 0 {
 			w = 1e-9
 		}
-		eligible = append(eligible, candidate{idx: i, effW: w, lo: lo})
+		eligible = append(eligible, candidate{effW: w, lo: lo, hi: hi})
 		total += w
 	}
 	if len(eligible) == 0 {
-		return minWireLen
+		return 0, false
 	}
 	r := s.rng.Float64() * total
 	acc := 0.0
@@ -172,11 +191,23 @@ func (s *AliasSampler) SampleAtLeast(minWireLen int) int {
 			break
 		}
 	}
-	b := s.buckets[chosen.idx]
-	if b.Max <= chosen.lo {
-		return chosen.lo
+	if chosen.hi <= chosen.lo {
+		return chosen.lo, true
 	}
-	return chosen.lo + s.rng.IntN(b.Max-chosen.lo+1)
+	return chosen.lo + s.rng.IntN(chosen.hi-chosen.lo+1), true
+}
+
+// SampleAtLeast samples a wire length >= minWireLen from qualifying buckets weighted
+// by each bucket's empirical weight multiplied by its valid overlap ratio above minWireLen
+// (preventing artificial pileup at clipped bucket edges).
+func (s *AliasSampler) SampleAtLeast(minWireLen int) int {
+	if minWireLen > 16406 {
+		return 16406
+	}
+	if v, ok := s.SampleRange(minWireLen, 16406); ok {
+		return v
+	}
+	return minWireLen
 }
 
 func (s *AliasSampler) sampleBucket() RangeBucket {

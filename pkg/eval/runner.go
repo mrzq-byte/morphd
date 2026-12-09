@@ -29,6 +29,7 @@ type TraceMetrics struct {
 	FirstFlightMAE       float64
 	ExactLeakRate        float64
 	HighEntropyLeakRate  float64
+	EnvExceedRate        float64
 	SlowUpstreamTTFB     float64 // ms on Workload 2 (180ms upstream delay)
 	MaxPostTTFBSilenceMs float64 // ms max S2C gap after first >=100B response
 	TurnAlternation      float64 // fraction of direction flips
@@ -74,6 +75,10 @@ func RunEvaluation(ctx context.Context, dest, sni string) (*Report, error) {
 		ShortId:    sid,
 	}
 
+	s2cMaxEnv := maxWireInSlice(prof.RawRefS2C)
+	if s2cMaxEnv < 23 {
+		s2cMaxEnv = 16406
+	}
 	refCombined := append(append([]int(nil), prof.RawRefC2S...), prof.RawRefS2C...)
 	refMetrics := TraceMetrics{
 		Name:                 "Target SNI (" + sni + " via uTLS Chrome)",
@@ -86,6 +91,7 @@ func RunEvaluation(ctx context.Context, dest, sni string) (*Report, error) {
 		FirstFlightMAE:       0,
 		ExactLeakRate:        ExactLeakRate(refCombined, WorkloadSignatureSizes),
 		HighEntropyLeakRate:  ExactLeakRate(refCombined, HighEntropySignatureSizes),
+		EnvExceedRate:        OutOfEnvelopeRate(prof.RawRefS2C, 23, s2cMaxEnv),
 		SlowUpstreamTTFB:     prof.TTFBMs.P50,
 		MaxPostTTFBSilenceMs: prof.BurstGapMs.P90,
 		TurnAlternation:      prof.RefTurnAlternation,
@@ -236,6 +242,10 @@ func evalRawREALITY(ctx context.Context, cfg realityx.Config, prof *profiler.SNI
 
 	allEvents := append(append(append([]wiretap.RecordEvent(nil), ev1...), ev2...), ev3...)
 	combined := append(append([]int(nil), allC2S...), allS2C...)
+	s2cMaxEnv := maxWireInSlice(prof.RawRefS2C)
+	if s2cMaxEnv < 23 {
+		s2cMaxEnv = 16406
+	}
 	return TraceMetrics{
 		Name:                 "Unshaped REALITY (Direct Copy)",
 		C2SCount:             len(allC2S),
@@ -247,6 +257,7 @@ func evalRawREALITY(ctx context.Context, cfg realityx.Config, prof *profiler.SNI
 		FirstFlightMAE:       FirstFlightMAE(allC2S, prof.BootstrapC2S, 4),
 		ExactLeakRate:        ExactLeakRate(combined, WorkloadSignatureSizes),
 		HighEntropyLeakRate:  ExactLeakRate(combined, HighEntropySignatureSizes),
+		EnvExceedRate:        OutOfEnvelopeRate(allS2C, 23, s2cMaxEnv),
 		SlowUpstreamTTFB:     ttfbSlowMs,
 		MaxPostTTFBSilenceMs: maxPostGapMs,
 		TurnAlternation:      TurnAlternationRate(allEvents),
@@ -368,6 +379,10 @@ func evalSNIMorph(ctx context.Context, cfg realityx.Config, prof *profiler.SNIPr
 
 	allEvents := append(append(append([]wiretap.RecordEvent(nil), ev1...), ev2...), ev3...)
 	combined := append(append([]int(nil), allC2S...), allS2C...)
+	s2cMaxEnv := maxWireInSlice(prof.RawRefS2C)
+	if s2cMaxEnv < 23 {
+		s2cMaxEnv = 16406
+	}
 	return TraceMetrics{
 		Name:                 "REALITY + SNI-Morph (sni-adaptive)",
 		C2SCount:             len(allC2S),
@@ -379,6 +394,7 @@ func evalSNIMorph(ctx context.Context, cfg realityx.Config, prof *profiler.SNIPr
 		FirstFlightMAE:       FirstFlightMAE(allC2S, prof.BootstrapC2S, 4),
 		ExactLeakRate:        ExactLeakRate(combined, WorkloadSignatureSizes),
 		HighEntropyLeakRate:  ExactLeakRate(combined, HighEntropySignatureSizes),
+		EnvExceedRate:        OutOfEnvelopeRate(allS2C, 23, s2cMaxEnv),
 		SlowUpstreamTTFB:     ttfbSlowMs,
 		MaxPostTTFBSilenceMs: maxPostGapMs,
 		TurnAlternation:      TurnAlternationRate(allEvents),
@@ -399,6 +415,16 @@ func appendEvents(c2s, s2c []int, events []wiretap.RecordEvent) ([]int, []int) {
 	return c2s, s2c
 }
 
+func maxWireInSlice(xs []int) int {
+	m := 0
+	for _, x := range xs {
+		if x > m {
+			m = x
+		}
+	}
+	return m
+}
+
 func firstN(xs []int, n int) []int {
 	if len(xs) <= n {
 		return append([]int(nil), xs...)
@@ -417,8 +443,8 @@ func (r *Report) FormatMarkdown() string {
 	sb.WriteString(fmt.Sprintf("- **Target Bootstrap S2C**: `%v`\n\n", r.Profile.BootstrapS2C))
 
 	sb.WriteString("## Comparison Across Workloads (SSH-Interactive + TLS-in-TLS 180ms + Bulk-8K)\n\n")
-	sb.WriteString("| Transport | Integrity | C2S/S2C Records | KS Dist (C2S / S2C) | W1 Dist (C2S / S2C) | First-Flight MAE | All-Sig Leak | 539B/8K Leak | 180ms TTFB | Max Post-TTFB Gap | Turn Alt |\n")
-	sb.WriteString("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |\n")
+	sb.WriteString("| Transport | Integrity | C2S/S2C Records | KS Dist (C2S / S2C) | W1 Dist (C2S / S2C) | First-Flight MAE | All-Sig Leak | 539B/8K Leak | Env Exceed | 180ms TTFB | Max Post-TTFB Gap | Turn Alt |\n")
+	sb.WriteString("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |\n")
 
 	rows := []TraceMetrics{r.Reference, r.RawREALITY, r.SNIMorph}
 	for _, m := range rows {
@@ -426,11 +452,11 @@ func (r *Report) FormatMarkdown() string {
 		if !m.IntegrityPassed {
 			integ = "FAIL"
 		}
-		sb.WriteString(fmt.Sprintf("| %s | %s | %d / %d | %.3f / %.3f | %.1f / %.1f B | %.1f B | **%.2f%%** | **%.2f%%** | **%.2f ms** | **%.2f ms** | %.2f |\n",
+		sb.WriteString(fmt.Sprintf("| %s | %s | %d / %d | %.3f / %.3f | %.1f / %.1f B | %.1f B | **%.2f%%** | **%.2f%%** | **%.2f%%** | **%.2f ms** | **%.2f ms** | %.2f |\n",
 			m.Name, integ, m.C2SCount, m.S2CCount,
 			m.KSDistanceC2S, m.KSDistanceS2C,
 			m.Wasserstein1C2S, m.Wasserstein1S2C,
-			m.FirstFlightMAE, m.ExactLeakRate*100.0, m.HighEntropyLeakRate*100.0,
+			m.FirstFlightMAE, m.ExactLeakRate*100.0, m.HighEntropyLeakRate*100.0, m.EnvExceedRate*100.0,
 			m.SlowUpstreamTTFB, m.MaxPostTTFBSilenceMs, m.TurnAlternation))
 	}
 

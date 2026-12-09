@@ -34,7 +34,7 @@ flowchart LR
 | `pkg/profiler` | 使用 `uTLS Chrome` 绕开高层抽象直接探测目标 SNI 的裸 HTTP/2 帧/TLS 记录分布，提取 `BootstrapC2S/S2C`、重叠加权长度桶（`AliasSampler`）、控制帧尺寸、`TTFB` 与 `BurstGap` 分位数并导出 JSON。 |
 | `pkg/framing` | 内层轻量二进制分帧（`FrameAUTH`、`FrameSYN`、`FrameSYNUDP`、`FrameDATA`、`FrameFIN`、`FrameRST`、`FrameACK`、`FramePING`、`FramePAD`、`FrameNOP`），支持任意对齐到 `[23, 16406]` 外层 TLS 记录字节长度，并提供 UDP 报文分片重组。 |
 | `pkg/realityx` | 封装 `xtls/reality` 与 `xtls/utls`，启用 `DynamicRecordSizingDisabled` 锁死外层记录精确切分，支持 `chrome`/`firefox`/`safari`/`ios`/`edge`/`randomized` 指纹切换，确保未认证请求无损回落至 `dest`。 |
-| `pkg/shaper` | 核心整形状态机（`Bootstrap` / `Burst` / `Idle`），实现 FRONT 式首航对齐、慢上游渐进式 TTFB Bridge 掩护、1:1 交互乒乓阻尼及多记录 TCP Writev/Cork 合并（`CorkConn`）。 |
+| `pkg/shaper` | 核心整形状态机（`Bootstrap` / `Burst` / `Idle`），实现 FRONT 式首航对齐、覆盖与真包分离的预算控制（消除恒定偏移泄露）、目标 SNI 包络上限锁死、慢上游 TTFB Bridge 掩护、服务端免主动心跳、1:1 交互阻尼及多记录 TCP `CorkConn` 合并。 |
 | `pkg/mux` | N-to-M 多路复用连接池：支持 `Singleflight` 冷启动并发建连合并、后台闲置会话定时回收（`reapLoop`）、服务端并发流数上限保护、防重放 `FrameAUTH` 会话鉴权与单流 `512 KiB` 滑动窗口流控背压。 |
 | `pkg/netguard` | 客户端目标防回环校验（拦截指向隧道服务端自身 IP:Port 的 TCP/UDP 请求）与服务端抗 SSRF 解析拨号（默认拦截 `127.0.0.0/8`、RFC1918 私网、链路本地、`100.64.0.0/10` 等非公网地址）。 |
 | `pkg/xrayadapter` | 对接 Xray-core 习惯的 `Dialer` / `Listener` 适配器（基于 HKDF 派生会话 MorphSeed）。 |
@@ -46,11 +46,11 @@ flowchart LR
 
 使用 `www.apple.com` 作为目标 SNI，在三大对抗负载（`SSH-Interactive` + `TLS-in-TLS 180ms` + `Bulk-8K`）下实测（详见 [EVALUATION.md](EVALUATION.md)）：
 
-| Transport | 完整性 | KS 距离 (C2S / S2C) | W1 距离 (C2S / S2C) | 首航 MAE | 特征长度精确泄露率 | `539B / 8K` 泄露率 | 180ms 慢响应 TTFB | 后段最大静默 |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| Target SNI (`www.apple.com`) | PASS | `0.000 / 0.000` | `0.0 / 0.0 B` | `0.0 B` | **2.13%** | **0.00%** | **13.87 ms** | **16.84 ms** |
-| Unshaped REALITY (Direct Copy) | PASS | `0.433 / 0.397` | `62.1 / 3245.8 B` | `122.0 B` | **90.11%** | **37.36%** | **181.24 ms** | **0.00 ms** |
-| **REALITY + morphd (`sni-adaptive`)** | **PASS** | **`0.062 / 0.260`** | **`13.4 / 1165.8 B`** | **`1.2 B`** | **2.67%** | **0.00%** | **14.06 ms** | **17.59 ms** |
+| Transport | 完整性 | KS 距离 (C2S / S2C) | W1 距离 (C2S / S2C) | 首航 MAE | 特征长度精确泄露率 | `539B / 8K` 泄露率 | 越界记录率 | 180ms 慢响应 TTFB | 后段最大静默 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Target SNI (`www.apple.com`) | PASS | `0.000 / 0.000` | `0.0 / 0.0 B` | `0.0 B` | **0.00%** | **0.00%** | **0.00%** | **20.61 ms** | **21.97 ms** |
+| Unshaped REALITY (Direct Copy) | PASS | `0.438 / 0.464` | `55.8 / 3645.4 B` | `122.0 B` | **90.11%** | **37.36%** | **0.00%** | **181.31 ms** | **0.00 ms** |
+| **REALITY + morphd (`sni-adaptive`)** | **PASS** | **`0.094 / 0.198`** | **`20.8 / 1666.5 B`** | **`2.5 B`** | **0.00%** | **0.00%** | **0.00%** | **20.84 ms** | **24.34 ms** |
 
 ---
 

@@ -32,6 +32,7 @@ type ShapedConn struct {
 	kickCh      chan struct{}
 	ttfbArmCh   chan struct{}
 	ctrlCoverCh chan int
+	pongCh      chan [8]byte
 	stopCh      chan struct{}
 	doneCh      chan struct{}
 	readDoneCh  chan struct{}
@@ -67,6 +68,7 @@ func NewShapedConn(conn net.Conn, cfg Config) *ShapedConn {
 		kickCh:      make(chan struct{}, 1),
 		ttfbArmCh:   make(chan struct{}, 1),
 		ctrlCoverCh: make(chan int, 8),
+		pongCh:      make(chan [8]byte, 4),
 		stopCh:      make(chan struct{}),
 		doneCh:      make(chan struct{}),
 		readDoneCh:  make(chan struct{}),
@@ -296,12 +298,14 @@ func (sc *ShapedConn) readLoop() {
 			for _, f := range frames {
 				switch f.Type {
 				case framing.FramePING:
-					// Reply to ping request (flag == 1) with pong (flag == 2) only if needed.
+					// Reply to ping request (flag == 1) with an exact pingWireLen pong record (flag == 2).
 					if len(f.Body) == 9 && f.Body[0] == 1 {
-						pong := make([]byte, 9)
-						pong[0] = 2
-						copy(pong[1:], f.Body[1:])
-						_ = sc.EnqueueControl(framing.Frame{Type: framing.FramePING, StreamID: 0, Body: pong})
+						var ts [8]byte
+						copy(ts[:], f.Body[1:9])
+						select {
+						case sc.pongCh <- ts:
+						default:
+						}
 					}
 					continue
 				case framing.FrameACK:
@@ -384,7 +388,7 @@ func (sc *ShapedConn) writeLoop() {
 	}
 
 	resetIdle := func() {
-		if sc.cfg.DisableIdlePing || sc.cfg.Mode == ModePassthru {
+		if sc.cfg.IsServer || sc.cfg.DisableIdlePing || sc.cfg.Mode == ModePassthru {
 			return
 		}
 		sc.mu.Lock()
@@ -647,7 +651,7 @@ func (sc *ShapedConn) writeLoop() {
 					if cand > 1500 {
 						cand = 180 + sc.sm.rng.IntN(400)
 					}
-					if sc.sm.canSpendPadding(cand - framing.TLSRecordOverhead) {
+					if sc.sm.canSpendCoverPadding(cand - framing.TLSRecordOverhead) {
 						targetWire = cand
 						sc.sm.frontCoverSent++
 						ok = true
@@ -668,7 +672,7 @@ func (sc *ShapedConn) writeLoop() {
 				pingWire := sc.pingWireLen()
 				sc.mu.Lock()
 				sc.sm.state = StateIdle
-				ok := sc.sm.canSpendPadding(pingWire - framing.TLSRecordOverhead)
+				ok := sc.sm.canSpendCoverPadding(pingWire - framing.TLSRecordOverhead)
 				sc.mu.Unlock()
 				if ok {
 					if err := sc.emitPingRecord(pingWire); err != nil {
@@ -677,6 +681,11 @@ func (sc *ShapedConn) writeLoop() {
 				}
 			}
 			resetIdle()
+
+		case ts := <-sc.pongCh:
+			if err := sc.emitPingPongRecord(sc.pingWireLen(), 2, ts); err != nil {
+				return
+			}
 
 		case <-kaCh:
 			kaCh = nil
@@ -702,9 +711,24 @@ func (sc *ShapedConn) pingWireLen() int {
 
 func (sc *ShapedConn) flushBurst() (int, error) {
 	totalReal := 0
+	corkedCount := 0
+	corkedBytes := 0
+
+	uncork := func() error {
+		if corkedCount > 0 && sc.cfg.Corker != nil {
+			corkedCount = 0
+			corkedBytes = 0
+			return sc.cfg.Corker.UncorkFlush()
+		}
+		return nil
+	}
+
 	for {
 		pending := sc.queue.PendingBytes()
 		if pending == 0 {
+			if err := uncork(); err != nil {
+				return totalReal, err
+			}
 			return totalReal, nil
 		}
 		sc.mu.Lock()
@@ -717,17 +741,16 @@ func (sc *ShapedConn) flushBurst() (int, error) {
 		gap := sc.sm.sampleBurstGap()
 		sc.mu.Unlock()
 
-		corkFlight := len(preface) > 0 && sc.cfg.Corker != nil
-		if corkFlight {
+		if sc.cfg.Corker != nil && corkedCount == 0 && (len(preface) > 0 || sc.cfg.Mode != ModePassthru) {
 			sc.cfg.Corker.Cork()
 		}
 		for _, slot := range preface {
 			if err := sc.emitCoverRecord(slot); err != nil {
-				if corkFlight {
-					_ = sc.cfg.Corker.UncorkFlush()
-				}
+				_ = uncork()
 				return totalReal, err
 			}
+			corkedCount++
+			corkedBytes += slot
 		}
 
 		var realPulled int
@@ -740,18 +763,20 @@ func (sc *ShapedConn) flushBurst() (int, error) {
 		totalReal += realPulled
 
 		if err := sc.writeWireRecord(plain, realPulled, padBytes); err != nil {
-			if corkFlight {
-				_ = sc.cfg.Corker.UncorkFlush()
-			}
+			_ = uncork()
 			return totalReal, err
 		}
-		if corkFlight {
-			if err := sc.cfg.Corker.UncorkFlush(); err != nil {
+		corkedCount++
+		corkedBytes += len(plain) + framing.TLSRecordOverhead
+
+		morePending := sc.queue.PendingBytes() > 0
+		if !morePending || gap > 0 || corkedCount >= 4 || corkedBytes >= 32768 {
+			if err := uncork(); err != nil {
 				return totalReal, err
 			}
 		}
 
-		if gap > 0 && sc.queue.PendingBytes() > 0 {
+		if gap > 0 && morePending {
 			select {
 			case <-time.After(gap):
 			case <-sc.stopCh:
@@ -780,9 +805,15 @@ func (sc *ShapedConn) emitCoverRecord(targetWire int) error {
 }
 
 func (sc *ShapedConn) emitPingRecord(targetWire int) error {
+	var ts [8]byte
+	binary.BigEndian.PutUint64(ts[:], uint64(time.Now().UnixNano()))
+	return sc.emitPingPongRecord(targetWire, 1, ts)
+}
+
+func (sc *ShapedConn) emitPingPongRecord(targetWire int, flag byte, ts [8]byte) error {
 	var body [9]byte
-	body[0] = 1
-	binary.BigEndian.PutUint64(body[1:], uint64(time.Now().UnixNano()))
+	body[0] = flag
+	copy(body[1:], ts[:])
 	ping := framing.EncodeFrame(framing.Frame{Type: framing.FramePING, StreamID: 0, Body: body[:]})
 	if targetWire < framing.TLSRecordOverhead+len(ping) {
 		targetWire = framing.TLSRecordOverhead + len(ping)

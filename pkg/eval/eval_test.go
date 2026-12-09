@@ -1,7 +1,10 @@
 package eval
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"io"
 	"net"
 	"sync"
 	"testing"
@@ -177,4 +180,210 @@ func TestLiveEvaluationAgainstApple(t *testing.T) {
 		t.Fatalf("expected SNIMorph S2C KS < 0.35 and < RawREALITY, got %.3f vs %.3f",
 			rep.SNIMorph.KSDistanceS2C, rep.RawREALITY.KSDistanceS2C)
 	}
+}
+
+func TestMultiSNIEnvelopeAndSizeDecorrelation(t *testing.T) {
+	t.Run("Cloudflare_1391B_Envelope", func(t *testing.T) {
+		cfProf := profiler.DefaultHTTPSProfile("cdn-demo.example", "cdn-demo.example:443")
+		cfProf.BootstrapC2S = []int{92, 395, 31, 137}
+		cfProf.BootstrapS2C = []int{31, 334, 1391, 1391}
+		cfProf.SlowStartS2C = []int{1391, 1391}
+		cfProf.C2SBuckets = []profiler.RangeBucket{
+			{Min: 31, Max: 31, Weight: 0.2},
+			{Min: 92, Max: 140, Weight: 0.3},
+			{Min: 380, Max: 420, Weight: 0.5},
+		}
+		cfProf.S2CBuckets = []profiler.RangeBucket{
+			{Min: 31, Max: 31, Weight: 0.08},
+			{Min: 334, Max: 334, Weight: 0.12},
+			{Min: 1391, Max: 1391, Weight: 0.80},
+		}
+
+		c1, c2 := net.Pipe()
+		defer c1.Close()
+		defer c2.Close()
+
+		var (
+			mu      sync.Mutex
+			s2cLens []int
+			c2sLens []int
+		)
+		obsCli := &pipeLenRecorder{Conn: c1, onWrite: func(n int) {
+			mu.Lock()
+			c2sLens = append(c2sLens, n+22)
+			mu.Unlock()
+		}}
+		obsSrv := &pipeLenRecorder{Conn: c2, onWrite: func(n int) {
+			mu.Lock()
+			s2cLens = append(s2cLens, n+22)
+			mu.Unlock()
+		}}
+
+		scCli := shaper.NewShapedConn(obsCli, shaper.Config{Mode: shaper.ModeSNIAdaptive, Profile: cfProf, IsServer: false, DisableIdlePing: true})
+		scSrv := shaper.NewShapedConn(obsSrv, shaper.Config{Mode: shaper.ModeSNIAdaptive, Profile: cfProf, IsServer: true, DisableIdlePing: true})
+		sessCli := mux.NewSession(scCli, false)
+		sessSrv := mux.NewSession(scSrv, true)
+		defer sessCli.Close()
+		defer sessSrv.Close()
+
+		payload := make([]byte, 64*1024)
+		for i := range payload {
+			payload[i] = byte(i*31 + 7)
+		}
+
+		go func() {
+			st, _, err := sessSrv.AcceptStream()
+			if err != nil {
+				return
+			}
+			defer st.Close()
+			buf := make([]byte, 16)
+			_, _ = st.Read(buf[:4])
+			_, _ = st.Write(payload)
+			_ = st.CloseWrite()
+		}()
+
+		st, err := sessCli.OpenStream("cf.test:443")
+		if err != nil {
+			t.Fatalf("OpenStream: %v", err)
+		}
+		_, _ = st.Write([]byte("GET "))
+		got, err := io.ReadAll(st)
+		if err != nil {
+			t.Fatalf("ReadAll: %v", err)
+		}
+		if sha256.Sum256(got) != sha256.Sum256(payload) {
+			t.Fatalf("64KiB bulk payload mismatch")
+		}
+		_ = st.Close()
+		_ = sessCli.Close()
+		_ = sessSrv.Close()
+
+		mu.Lock()
+		s2cCopy := append([]int(nil), s2cLens...)
+		c2sCopy := append([]int(nil), c2sLens...)
+		mu.Unlock()
+
+		if rate := OutOfEnvelopeRate(s2cCopy, 23, 1391); rate != 0 {
+			t.Fatalf("Cloudflare S2C exceeded 1391B envelope (rate=%.2f%%): %v", rate*100, s2cCopy)
+		}
+		if rate := OutOfEnvelopeRate(c2sCopy, 23, 1391); rate != 0 {
+			t.Fatalf("Cloudflare C2S exceeded 1391B envelope (rate=%.2f%%): %v", rate*100, c2sCopy)
+		}
+	})
+
+	t.Run("SSH_SmallPacket_Decorrelation", func(t *testing.T) {
+		prof := profiler.DefaultAppleProfile()
+		c1, c2 := net.Pipe()
+		defer c1.Close()
+		defer c2.Close()
+
+		var (
+			mu      sync.Mutex
+			s2cLens []int
+		)
+		obsSrv := &pipeLenRecorder{Conn: c2, onWrite: func(n int) {
+			mu.Lock()
+			s2cLens = append(s2cLens, n+22)
+			mu.Unlock()
+		}}
+
+		scCli := shaper.NewShapedConn(c1, shaper.Config{Mode: shaper.ModeSNIAdaptive, Profile: prof, IsServer: false, DisableIdlePing: true})
+		scSrv := shaper.NewShapedConn(obsSrv, shaper.Config{Mode: shaper.ModeSNIAdaptive, Profile: prof, IsServer: true, DisableIdlePing: true})
+		sessCli := mux.NewSession(scCli, false)
+		sessSrv := mux.NewSession(scSrv, true)
+		defer sessCli.Close()
+		defer sessSrv.Close()
+
+		go func() {
+			st, _, err := sessSrv.AcceptStream()
+			if err != nil {
+				return
+			}
+			defer st.Close()
+			buf := make([]byte, 512)
+			for {
+				n, err := st.Read(buf)
+				if n > 0 {
+					if _, werr := st.Write(buf[:n]); werr != nil {
+						return
+					}
+				}
+				if err != nil {
+					return
+				}
+			}
+		}()
+
+		st, err := sessCli.OpenStream("ssh.test:22")
+		if err != nil {
+			t.Fatalf("OpenStream: %v", err)
+		}
+		defer st.Close()
+
+		// Exhaust initial bootstrap slots first.
+		for i := 0; i < 6; i++ {
+			msg := bytes.Repeat([]byte{'B'}, 40)
+			if _, err := st.Write(msg); err != nil {
+				t.Fatalf("warmup write %d: %v", i, err)
+			}
+			resp := make([]byte, len(msg))
+			if _, err := io.ReadFull(st, resp); err != nil {
+				t.Fatalf("warmup read %d: %v", i, err)
+			}
+		}
+
+		mu.Lock()
+		baseIdx := len(s2cLens)
+		mu.Unlock()
+
+		pattern := []int{36, 52, 68}
+		var innerSizes []int
+		var pairedOuter []int
+		for i := 0; i < 30; i++ {
+			sz := pattern[i%len(pattern)]
+			msg := bytes.Repeat([]byte{byte('a' + i%26)}, sz)
+			mu.Lock()
+			before := len(s2cLens)
+			mu.Unlock()
+			if _, err := st.Write(msg); err != nil {
+				t.Fatalf("ssh write %d: %v", i, err)
+			}
+			resp := make([]byte, sz)
+			if _, err := io.ReadFull(st, resp); err != nil {
+				t.Fatalf("ssh read %d: %v", i, err)
+			}
+			time.Sleep(5 * time.Millisecond)
+			mu.Lock()
+			if len(s2cLens) > before {
+				innerSizes = append(innerSizes, sz)
+				pairedOuter = append(pairedOuter, s2cLens[before])
+			}
+			mu.Unlock()
+		}
+
+		_ = st.Close()
+		_ = sessCli.Close()
+		_ = sessSrv.Close()
+
+		mu.Lock()
+		tailS2C := append([]int(nil), s2cLens[baseIdx:]...)
+		mu.Unlock()
+
+		corr := SizeCorrelation(innerSizes, pairedOuter)
+		if corr >= 0.45 {
+			t.Fatalf("linear size correlation too high (r=%.3f >= 0.45); paired inner=%v outer=%v", corr, innerSizes[:8], pairedOuter[:8])
+		}
+		constOffsets := 0
+		for i := 1; i < len(innerSizes); i++ {
+			if pairedOuter[i]-innerSizes[i] == pairedOuter[i-1]-innerSizes[i-1] &&
+				pairedOuter[i]-innerSizes[i] <= 48 {
+				constOffsets++
+			}
+		}
+		if constOffsets >= 3 {
+			t.Fatalf("detected constant-offset length leakage (%d pairs), outer=%v", constOffsets, tailS2C)
+		}
+		t.Logf("SSH 30-write decorrelation passed: |r|=%.3f, sample S2C=%v", corr, firstN(tailS2C, 10))
+	})
 }

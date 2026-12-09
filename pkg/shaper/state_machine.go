@@ -118,9 +118,11 @@ type stateMachine struct {
 	slowStart     []int
 	bootIdx       int
 	slowIdx       int
-	startedAt     time.Time
-	realBytesSent int64
-	padBytesSent  int64
+	startedAt      time.Time
+	maxProfileWire int
+	realBytesSent  int64
+	padBytesSent   int64
+	coverPadSent   int64
 
 	// Client-side H2 WINDOW_UPDATE mimicry tracking
 	s2cDataSinceAck  int
@@ -140,9 +142,9 @@ type stateMachine struct {
 
 const (
 	// maxBridgeRecords bounds cover records emitted while waiting on a slow upstream.
-	maxBridgeRecords = 24
-	// bridgeWindow bounds how long post-TTFB bridging continues (covers ~2 trans-oceanic RTTs).
-	bridgeWindow = 450 * time.Millisecond
+	maxBridgeRecords = 8
+	// bridgeWindow bounds how long post-TTFB bridging continues (~320ms covers 2 trans-oceanic RTTs).
+	bridgeWindow = 320 * time.Millisecond
 )
 
 func newStateMachine(cfg Config) *stateMachine {
@@ -165,6 +167,27 @@ func newStateMachine(cfg Config) *stateMachine {
 	}
 	rng := rand.New(rand.NewChaCha8(key))
 
+	s2cMax := 0
+	for _, b := range cfg.Profile.S2CBuckets {
+		if b.Max > s2cMax {
+			s2cMax = b.Max
+		}
+	}
+	for _, w := range cfg.Profile.BootstrapS2C {
+		if w > s2cMax {
+			s2cMax = w
+		}
+	}
+	if s2cMax < 512 {
+		s2cMax = framing.MaxTLSWireLen
+	}
+	s2cMax = framing.ClampWireLen(s2cMax)
+	maxProfileWire := s2cMax
+	if !cfg.IsServer && maxProfileWire > 4096 {
+		// Bound C2S uploads to realistic HTTP/2 POST chunks (<=4096B) while still honoring smaller CDN caps (e.g. 1391B).
+		maxProfileWire = 4096
+	}
+
 	sm := &stateMachine{
 		cfg:              cfg,
 		state:            StateBootstrap,
@@ -173,6 +196,7 @@ func newStateMachine(cfg Config) *stateMachine {
 		bootstrap:        append([]int(nil), bootstrap...),
 		slowStart:        append([]int(nil), cfg.Profile.SlowStartS2C...),
 		startedAt:        time.Now(),
+		maxProfileWire:   maxProfileWire,
 		frontCoverBudget: 12,
 	}
 	if len(sm.bootstrap) == 0 {
@@ -226,6 +250,20 @@ func (sm *stateMachine) canSpendPadding(pad int) bool {
 	return int64(pad) <= sm.remainingPaddingBudget()
 }
 
+func (sm *stateMachine) canSpendCoverPadding(pad int) bool {
+	if sm.cfg.Mode == ModePassthru {
+		return false
+	}
+	if pad <= 0 {
+		return true
+	}
+	coverCap := sm.cfg.BootstrapAllowance + sm.realBytesSent/4
+	if sm.cfg.Mode == ModeSNIStrict {
+		coverCap = sm.cfg.BootstrapAllowance*2 + sm.realBytesSent/2
+	}
+	return sm.coverPadSent+int64(pad) <= coverCap
+}
+
 // selectTargetWireLen chooses the exact outer TLS wire length [23..16406] for the next flush.
 // pendingPlainBytes is the total queued frame bytes (control + data), and minRequiredPlain
 // is the minimum plaintext needed to fit at least the head control/data frame.
@@ -256,15 +294,15 @@ func (sm *stateMachine) selectTargetWireLen(pendingPlainBytes, minRequiredPlain 
 			}
 			if slot >= minWire {
 				// Preserve exact H2 preface/control frame lengths (<= 100); add slight seeded jitter on larger slots
-				// only when it doesn't break minWire or hit forbidden exact raw lengths.
-				if slot > 100 && slot < framing.MaxTLSWireLen && slot != pendingPlainBytes+framing.TLSRecordOverhead {
+				// only within the SNI's envelope ceiling and when it doesn't break minWire or hit raw lengths.
+				if slot > 100 && slot < sm.maxProfileWire && slot < framing.MaxTLSWireLen && slot != pendingPlainBytes+framing.TLSRecordOverhead {
 					jitter := sm.rng.IntN(17) - 8
 					cand := framing.ClampWireLen(slot + jitter)
-					if cand >= minWire && cand != pendingPlainBytes+framing.TLSRecordOverhead {
+					if cand >= minWire && cand <= sm.maxProfileWire && cand != pendingPlainBytes+framing.TLSRecordOverhead {
 						slot = cand
 					}
 				}
-				return slot
+				return framing.ClampWireLen(minInt(slot, maxInt(minWire, sm.maxProfileWire)))
 			}
 		}
 	}
@@ -281,52 +319,76 @@ func (sm *stateMachine) selectTargetWireLen(pendingPlainBytes, minRequiredPlain 
 		}
 	}
 
-	// 3. Large queued buffer (>= 4096B): keep high efficiency & avoid Go 8K (8214B) chunk spikes.
-	if pendingPlainBytes >= 4096 {
-		if pendingPlainBytes >= 14000 {
-			return framing.MaxTLSWireLen // 16406B
+	// 3. Large queued buffer (>= 4096B or near profile envelope cap): respect target SNI max record ceiling.
+	bulkCap := sm.maxProfileWire
+	if bulkCap < minWire {
+		bulkCap = minWire
+	}
+	if pendingPlainBytes >= 4096 || pendingPlainBytes+framing.TLSRecordOverhead >= bulkCap {
+		if pendingPlainBytes+framing.TLSRecordOverhead >= bulkCap {
+			loTail := maxInt(minWire, (bulkCap*3)/4)
+			if target, ok := sm.sampler.SampleRange(loTail, bulkCap); ok && target != 8214 {
+				return framing.ClampWireLen(target)
+			}
+			return framing.ClampWireLen(bulkCap)
 		}
-		target := sm.sampler.SampleAtLeast(maxInt(minWire, minInt(pendingPlainBytes+framing.TLSRecordOverhead+5, framing.MaxTLSWireLen)))
+		searchLo := maxInt(minWire, minInt(pendingPlainBytes+framing.TLSRecordOverhead+5, bulkCap))
+		target, ok := sm.sampler.SampleRange(searchLo, bulkCap)
+		if !ok {
+			target = bulkCap
+		}
 		// Never mirror an exact 8192B write as 8214B on the wire.
 		if target == 8214 || target == pendingPlainBytes+framing.TLSRecordOverhead {
-			if target+128 <= framing.MaxTLSWireLen {
-				target = sm.sampler.SampleAtLeast(target + 32)
+			if bumped, ok := sm.sampler.SampleRange(minInt(target+32, bulkCap), bulkCap); ok && bumped != 8214 {
+				target = bumped
 			} else {
-				target = framing.MaxTLSWireLen
+				target = bulkCap
 			}
 		}
 		return framing.ClampWireLen(target)
 	}
 
 	// 4. Small/medium writes (SSH keystrokes, inner TLS handshake, HTTP headers):
-	// Break 1:1 size correlation via empirical SNI AliasSampler + non-zero minimum padding jitter.
+	// Break 1:1 size correlation via empirical SNI AliasSampler within envelope bounds.
 	minTarget := pendingPlainBytes + framing.TLSRecordOverhead
 	if minTarget < minWire {
 		minTarget = minWire
 	}
-	// Ensure we don't emit exact unpadded inner payload length when data is present.
-	searchFloor := minTarget + 1
-	if searchFloor > framing.MaxTLSWireLen {
-		searchFloor = framing.MaxTLSWireLen
+	envMax := sm.maxProfileWire
+	if envMax < minTarget {
+		envMax = minTarget
 	}
-	target := sm.sampler.SampleAtLeast(searchFloor)
+	searchFloor := minInt(minTarget+1, envMax)
+	target, ok := sm.sampler.SampleRange(searchFloor, envMax)
+	if !ok {
+		target = sm.sampler.SampleAtLeast(searchFloor)
+	}
 	if target == minTarget || target == 8214 || target == 539 {
 		bump := 1 + sm.rng.IntN(48)
-		target = framing.ClampWireLen(target + bump)
+		cand := framing.ClampWireLen(target + bump)
+		if cand <= envMax {
+			target = cand
+		}
 	}
 
-	// Respect padding ratio budget for non-bootstrap small packets.
+	// When real-data padding ratio budget is tight, stay on a compact real SNI bucket or
+	// randomized offset — NEVER clamp to a constant +16B offset.
 	padNeeded := target - minTarget
 	if padNeeded > 0 && !sm.canSpendPadding(padNeeded) {
-		budget := int(sm.remainingPaddingBudget())
-		if budget < 16 {
-			budget = 16
+		compactHi := minInt(envMax, maxInt(minTarget+1200, 1500))
+		if cand, ok := sm.sampler.SampleRange(searchFloor, compactHi); ok &&
+			cand != minTarget && cand != 8214 && cand != 539 {
+			return framing.ClampWireLen(cand)
 		}
-		capped := framing.ClampWireLen(minTarget + budget)
-		if capped == minTarget && capped < framing.MaxTLSWireLen {
-			capped++
+		randOff := 32 + sm.rng.IntN(256)
+		cand := framing.ClampWireLen(minTarget + randOff)
+		if cand > envMax && minTarget < envMax {
+			cand = envMax
 		}
-		return capped
+		if cand == 539 || cand == 8214 || cand == minTarget {
+			cand = framing.ClampWireLen(cand + 17)
+		}
+		return cand
 	}
 	return framing.ClampWireLen(target)
 }
@@ -368,7 +430,7 @@ func (sm *stateMachine) nextResponseCoverBatch() []int {
 		if sm.bootIdx >= len(sm.bootstrap) {
 			sm.state = StateBurst
 		}
-		if !sm.canSpendPadding(slot - framing.TLSRecordOverhead) {
+		if !sm.canSpendCoverPadding(slot - framing.TLSRecordOverhead) {
 			break
 		}
 		batch = append(batch, slot)
@@ -379,7 +441,7 @@ func (sm *stateMachine) nextResponseCoverBatch() []int {
 	}
 	if !hasRespHeader {
 		cand := sm.sampleS2CHeaderCoverWireLen()
-		if sm.canSpendPadding(cand - framing.TLSRecordOverhead) {
+		if sm.canSpendCoverPadding(cand - framing.TLSRecordOverhead) {
 			batch = append(batch, cand)
 		}
 	}
@@ -398,22 +460,22 @@ func (sm *stateMachine) bridgeActive() bool {
 }
 
 // sampleBridgeGap draws an inter-record gap from the target SNI's measured burst-gap
-// quantiles so post-TTFB silence matches the real site instead of a fixed 35-65ms cadence.
+// quantiles (clamped to realistic [14ms, 42ms] response cadence).
 func (sm *stateMachine) sampleBridgeGap() time.Duration {
 	q := sm.cfg.Profile.BurstGapMs
 	lo := q.P50
-	if lo < 4 {
-		lo = 4
+	if lo < 14 {
+		lo = 14
 	}
-	if lo > 25 {
-		lo = 25
+	if lo > 26 {
+		lo = 26
 	}
 	hi := q.P90
-	if hi < lo+6 {
-		hi = lo + 6
+	if hi < lo+10 {
+		hi = lo + 10
 	}
-	if hi > 40 {
-		hi = 40
+	if hi > 42 {
+		hi = 42
 	}
 	ms := lo + sm.rng.Float64()*(hi-lo)
 	return time.Duration(ms * float64(time.Millisecond))
@@ -436,7 +498,10 @@ func (sm *stateMachine) sampleS2CHeaderCoverWireLen() int {
 	if len(hdrs) > 0 {
 		base := hdrs[sm.rng.IntN(len(hdrs))]
 		jitter := sm.rng.IntN(33) - 16
-		return framing.ClampWireLen(maxInt(140, base+jitter))
+		return framing.ClampWireLen(maxInt(120, minInt(sm.maxProfileWire, base+jitter)))
+	}
+	if cand, ok := sm.sampler.SampleRange(120, minInt(sm.maxProfileWire, 1500)); ok {
+		return cand
 	}
 	return 240 + sm.rng.IntN(240)
 }
@@ -447,17 +512,22 @@ func (sm *stateMachine) nextBridgeStep() (targetWire int, delay time.Duration, o
 	}
 	var cand int
 	if sm.bridgeSent%2 == 0 {
-		cand = sm.cfg.Profile.ControlFrames.SettingsAckWire
-		if cand < framing.MinTLSWireLen {
-			cand = 31
-		}
-		if sm.rng.Float64() < 0.55 {
-			cand = 140 + sm.rng.IntN(220)
+		if sm.rng.Float64() < 0.35 {
+			cand = sm.cfg.Profile.ControlFrames.SettingsAckWire
+			if cand < framing.MinTLSWireLen {
+				cand = 31
+			}
+		} else {
+			cand = sm.sampleS2CHeaderCoverWireLen()
 		}
 	} else {
-		cand = 160 + sm.rng.IntN(280)
+		var found bool
+		cand, found = sm.sampler.SampleRange(60, minInt(sm.maxProfileWire, 1500))
+		if !found {
+			cand = sm.sampleS2CHeaderCoverWireLen()
+		}
 	}
-	if !sm.canSpendPadding(cand - framing.TLSRecordOverhead) {
+	if !sm.canSpendCoverPadding(cand - framing.TLSRecordOverhead) {
 		return 0, 0, false
 	}
 	sm.bridgeSent++
@@ -496,21 +566,28 @@ func (sm *stateMachine) shouldEmitInteractiveCompanion(flushedBytes int) (target
 		return 0, 0, false
 	}
 	if !sm.cfg.IsServer {
-		if sm.alternatingTurns >= 2 && flushedBytes >= 40 && sm.rng.Float64() < 0.65 {
+		if sm.alternatingTurns >= 2 && sm.rng.Float64() < 0.65 {
 			w := sm.sampleC2SControlWireLen()
-			if sm.canSpendPadding(w - framing.TLSRecordOverhead) {
+			if sm.canSpendCoverPadding(w - framing.TLSRecordOverhead) {
 				d := time.Duration((1.0 + sm.rng.Float64()*2.5) * float64(time.Millisecond))
 				return w, d, true
 			}
 		}
 		return 0, 0, false
 	}
-	if sm.alternatingTurns >= 3 && flushedBytes < 256 && sm.rng.Float64() < 0.45 {
-		w := sm.cfg.Profile.ControlFrames.SettingsAckWire
-		if w < framing.MinTLSWireLen {
-			w = 31
+	if sm.alternatingTurns >= 2 && flushedBytes < 512 && sm.rng.Float64() < 0.55 {
+		var w int
+		if sm.rng.Float64() < 0.5 {
+			w = sm.cfg.Profile.ControlFrames.SettingsAckWire
+			if w < framing.MinTLSWireLen {
+				w = 31
+			}
+		} else if cand, found := sm.sampler.SampleRange(31, minInt(sm.maxProfileWire, 600)); found {
+			w = cand
+		} else {
+			w = sm.sampleS2CHeaderCoverWireLen()
 		}
-		if sm.canSpendPadding(w - framing.TLSRecordOverhead) {
+		if sm.canSpendCoverPadding(w - framing.TLSRecordOverhead) {
 			d := time.Duration((1.0 + sm.rng.Float64()*2.5) * float64(time.Millisecond))
 			return w, d, true
 		}
@@ -532,7 +609,7 @@ func (sm *stateMachine) popClientLeadingPrefaceSlots(pendingPlain int) []int {
 			break
 		}
 		// Ensure there's still a larger bootstrap slot left (or burst sampler) after popping.
-		if !sm.canSpendPadding(slot - framing.TLSRecordOverhead) {
+		if !sm.canSpendCoverPadding(slot - framing.TLSRecordOverhead) {
 			break
 		}
 		sm.bootIdx++
@@ -607,6 +684,10 @@ func (sm *stateMachine) sampleIdlePingDelay() time.Duration {
 
 func (sm *stateMachine) recordSent(realBytes, padBytes int) {
 	sm.realBytesSent += int64(realBytes)
+	if realBytes == 0 {
+		sm.coverPadSent += int64(padBytes)
+		return
+	}
 	sm.padBytesSent += int64(padBytes)
 }
 
@@ -618,7 +699,7 @@ func (sm *stateMachine) onRecvDataRecord() (shouldSendWindowUpdate bool) {
 	if sm.s2cDataSinceAck >= sm.nextAckThreshold {
 		sm.s2cDataSinceAck = 0
 		sm.resetAckThreshold()
-		if sm.canSpendPadding(sm.cfg.Profile.ControlFrames.WindowUpdateWire - framing.TLSRecordOverhead) {
+		if sm.canSpendCoverPadding(sm.cfg.Profile.ControlFrames.WindowUpdateWire - framing.TLSRecordOverhead) {
 			return true
 		}
 	}

@@ -62,6 +62,30 @@ func TestAliasSamplerSampleAtLeastOverlapWeighting(t *testing.T) {
 	}
 }
 
+func TestAliasSamplerSampleRangeAndMaxVal(t *testing.T) {
+	buckets := []RangeBucket{
+		{Min: 31, Max: 31, Weight: 0.2},
+		{Min: 300, Max: 500, Weight: 0.4},
+		{Min: 1200, Max: 1391, Weight: 0.4},
+	}
+	s := NewAliasSampler(buckets, []byte("range-seed"), 0)
+	if got := s.MaxVal(); got != 1391 {
+		t.Fatalf("MaxVal() = %d, want 1391", got)
+	}
+	for i := 0; i < 500; i++ {
+		v, ok := s.SampleRange(250, 1300)
+		if !ok {
+			t.Fatalf("expected SampleRange(250, 1300) to succeed")
+		}
+		if v < 250 || v > 1300 {
+			t.Fatalf("SampleRange(250, 1300) returned out-of-range %d", v)
+		}
+	}
+	if _, ok := s.SampleRange(600, 900); ok {
+		t.Fatalf("expected SampleRange(600, 900) to return false when no bucket intersects")
+	}
+}
+
 func TestProfileJSONRoundTrip(t *testing.T) {
 	prof := DefaultAppleProfile()
 	p := filepath.Join(t.TempDir(), "apple_profile.json")

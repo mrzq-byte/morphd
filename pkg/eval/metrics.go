@@ -225,3 +225,53 @@ func filterAfterTickets(events []wiretap.RecordEvent, skipTickets int) []wiretap
 	}
 	return out
 }
+
+// SizeCorrelation computes the absolute Pearson correlation |r| in [0, 1] between
+// paired inner write sizes and outer TLS wire lengths. Values near 1.0 indicate
+// linear 1:1 length leakage; shaped traffic decorrelates this toward < 0.4.
+func SizeCorrelation(xs, ys []int) float64 {
+	n := len(xs)
+	if len(ys) < n {
+		n = len(ys)
+	}
+	if n < 3 {
+		return 0
+	}
+	var sumX, sumY float64
+	for i := 0; i < n; i++ {
+		sumX += float64(xs[i])
+		sumY += float64(ys[i])
+	}
+	meanX := sumX / float64(n)
+	meanY := sumY / float64(n)
+	var num, denX, denY float64
+	for i := 0; i < n; i++ {
+		dx := float64(xs[i]) - meanX
+		dy := float64(ys[i]) - meanY
+		num += dx * dy
+		denX += dx * dx
+		denY += dy * dy
+	}
+	if denX <= 0 || denY <= 0 {
+		return 0
+	}
+	r := math.Abs(num / math.Sqrt(denX*denY))
+	if r > 1 {
+		return 1
+	}
+	return r
+}
+
+// OutOfEnvelopeRate returns the fraction (0..1) of wire lengths outside [minWire, maxWire].
+func OutOfEnvelopeRate(samples []int, minWire, maxWire int) float64 {
+	if len(samples) == 0 {
+		return 0
+	}
+	outside := 0
+	for _, s := range samples {
+		if s < minWire || s > maxWire {
+			outside++
+		}
+	}
+	return float64(outside) / float64(len(samples))
+}

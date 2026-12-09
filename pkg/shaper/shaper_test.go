@@ -3,6 +3,7 @@ package shaper
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"io"
 	"net"
 	"sync"
@@ -385,5 +386,53 @@ func TestReadIdleTimeoutDetectsDeadPeer(t *testing.T) {
 	case <-closedCh:
 	case <-time.After(2 * time.Second):
 		t.Fatalf("Close hung after ReadIdleTimeout")
+	}
+}
+
+func TestServerDoesNotSendUnsolicitedIdlePingAndRepliesExactPong(t *testing.T) {
+	prof := profiler.DefaultAppleProfile()
+	prof.IdlePingMinMs = 50
+	prof.IdlePingMaxMs = 80
+	prof.ControlFrames.PingWire = 39
+
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	obsSrv := &observingConn{Conn: c2}
+	scSrv := NewShapedConn(obsSrv, Config{
+		Mode:            ModeSNIAdaptive,
+		Profile:         prof,
+		IsServer:        true,
+		DisableIdlePing: false,
+	})
+	defer scSrv.Close()
+
+	// Stay completely idle for 250ms (> 3x IdlePingMaxMs): server must emit 0 records.
+	time.Sleep(250 * time.Millisecond)
+	if w := obsSrv.snapshot(); len(w) != 0 {
+		t.Fatalf("expected server to emit 0 unsolicited idle pings, got %+v", w)
+	}
+
+	// Now send a client FramePING(flag=1) -> server must emit exactly one 39B PONG record.
+	scCli := NewShapedConn(c1, Config{
+		Mode:            ModePassthru,
+		Profile:         prof,
+		IsServer:        false,
+		DisableIdlePing: true,
+	})
+	defer scCli.Close()
+
+	var body [9]byte
+	body[0] = 1
+	binary.BigEndian.PutUint64(body[1:], uint64(time.Now().UnixNano()))
+	if err := scCli.EnqueueControl(framing.Frame{Type: framing.FramePING, StreamID: 0, Body: body[:]}); err != nil {
+		t.Fatalf("EnqueueControl PING: %v", err)
+	}
+	time.Sleep(80 * time.Millisecond)
+
+	w := obsSrv.snapshot()
+	if len(w) != 1 || w[0].wireLen != 39 {
+		t.Fatalf("expected server to reply with single exact 39B PONG, got %+v", w)
 	}
 }
